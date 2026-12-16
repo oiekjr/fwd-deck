@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 22 22">
+  <defs>
+    <mask id="arrow">
+      <rect width="22" height="22" fill="white"/>
+      <path d="M2 11.5h12M10.5 8l3.5 3.5-3.5 3.5" stroke="black" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </mask>
+  </defs>
+  <path d="M2.75 17.5V10a8.25 8.25 0 0 1 16.5 0v7.5q0 1.25-1.25 1.25H4q-1.25 0-1.25-1.25Z" mask="url(#arrow)"/>
+</svg>

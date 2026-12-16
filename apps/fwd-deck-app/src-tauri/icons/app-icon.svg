@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x2=".35" y2="1">
+      <stop stop-color="#24456e"/>
+      <stop offset=".48" stop-color="#11203e"/>
+      <stop offset="1" stop-color="#0b0e25"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".55" cy=".45" r=".54">
+      <stop stop-color="#2362d1" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#2841a2" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x2=".25" y2="1">
+      <stop stop-color="#b6e3ff" stop-opacity=".6"/>
+      <stop offset=".45" stop-color="#618ad2" stop-opacity=".26"/>
+      <stop offset="1" stop-color="#7787bc" stop-opacity=".42"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" y1=".8" x2=".92" y2=".22">
+      <stop stop-color="#ac6bff"/>
+      <stop offset=".45" stop-color="#3876ff"/>
+      <stop offset=".78" stop-color="#1edfff"/>
+      <stop offset="1" stop-color="#78ffeb"/>
+    </linearGradient>
+    <linearGradient id="depth" x1=".6" y1="0" x2=".9" y2="1">
+      <stop stop-color="#47daf8"/>
+      <stop offset=".44" stop-color="#2174da"/>
+      <stop offset="1" stop-color="#6340d9"/>
+    </linearGradient>
+    <linearGradient id="light" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#c6e6ff"/>
+    </linearGradient>
+    <filter id="shadow" x="-.5" y="-.5" width="2" height="2">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <path id="tileShape" d="M392 100H632C733 100 784 100 837 134C858 148 876 166 890 187C924 240 924 291 924 392V632C924 733 924 784 890 837C876 858 858 876 837 890C784 924 733 924 632 924H392C291 924 240 924 187 890C166 876 148 858 134 837C100 784 100 733 100 632V392C100 291 100 240 134 187C148 166 166 148 187 134C240 100 291 100 392 100Z"/>
+    <path id="arrow" d="M232 551H580M473 444L580 551 473 658"/>
+  </defs>
+  <use href="#tileShape" fill="#050617" opacity=".32" transform="translate(0 14)" filter="url(#shadow)"/>
+  <use href="#tileShape" fill="url(#tile)" stroke="url(#edge)" stroke-width="4"/>
+  <use href="#tileShape" fill="url(#glow)"/>
+  <path fill="url(#depth)" d="M518 237H588A242 242 0 0 1 830 479V738Q830 764 804 764H704V479A186 186 0 0 0 518 293Z"/>
+  <path stroke="url(#edge)" stroke-width="3" fill="url(#face)" d="M276 738V479A242 242 0 0 1 760 479V738Q760 764 734 764H686Q660 764 660 738V479A142 142 0 0 0 376 479V738Q376 764 350 764H302Q276 764 276 738Z"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#arrow" stroke="#08062f" stroke-width="108" filter="url(#shadow)" transform="translate(0 12)" opacity=".6"/>
+    <use href="#arrow" stroke="url(#light)" stroke-width="84"/>
+  </g>
+</svg>

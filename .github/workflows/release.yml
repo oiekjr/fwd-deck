@@ -299,6 +299,7 @@ jobs:
           tap_path="$(brew --repository)/Library/Taps/oiekjr/homebrew-tap"
           mkdir -p "$(dirname "$tap_path")"
           ln -s "$PWD" "$tap_path"
+          brew trust oiekjr/tap
 
           brew style Formula Casks
           brew readall --aliases --os=all --arch=all oiekjr/tap

@@ -1105,8 +1105,7 @@ fn initialize_tray(app: &tauri::AppHandle) -> Result<(), AppError> {
     let tray_icon_image = tray_icon_image(icon_kind)?;
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .icon(tray_icon_image)
-        .icon_as_template(true)
+        .icon_templated(tray_icon_image)
         .tooltip(APP_DISPLAY_NAME)
         .show_menu_on_left_click(true)
         .on_menu_event(handle_tray_menu_event);
@@ -2218,8 +2217,7 @@ fn update_tray_icon_if_changed(
     }
 
     if let Some(icon) = tray_state.icon() {
-        icon.set_icon(Some(tray_icon_image(next_icon_kind)?))?;
-        icon.set_icon_as_template(true)?;
+        icon.set_icon_templated(Some(tray_icon_image(next_icon_kind)?))?;
     }
 
     tray_state.set_icon_kind(next_icon_kind);

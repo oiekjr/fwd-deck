@@ -20,12 +20,12 @@ objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 shlex = "1"
-tauri = "2.10.3"
-tauri-build = "2.5.6"
-tauri-plugin-dialog = "2.7.0"
-tauri-plugin-single-instance = "2.4.1"
+tauri = "2.13.1"
+tauri-build = "2.8.1"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-single-instance = "2.5.5"
 tempfile = "3"
 thiserror = "2"
 toml = "0.8"

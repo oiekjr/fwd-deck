@@ -1,6 +1,6 @@
 [package]
 name = "fwd-deck-cli"
-version = "26.1217.1"
+version = "26.1223.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

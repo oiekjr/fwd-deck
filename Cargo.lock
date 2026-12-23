@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "fwd-deck-app"
-version = "26.1217.1"
+version = "26.1223.1"
 dependencies = [
  "fwd-deck-cli",
  "fwd-deck-core",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "fwd-deck-cli"
-version = "26.1217.1"
+version = "26.1223.1"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "fwd-deck-core"
-version = "26.1217.1"
+version = "26.1223.1"
 dependencies = [
  "cc",
  "libc",

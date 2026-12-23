@@ -6,7 +6,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,8 +16,10 @@ env:
   TAP_REPOSITORY: oiekjr/homebrew-tap
 
 jobs:
-  release:
-    name: Publish unsigned binaries and Homebrew tap
+  build:
+    name: Build unsigned binaries
+    outputs:
+      artifact: ${{ steps.assets.outputs.artifact }}
     runs-on: macos-15
     timeout-minutes: 90
 
@@ -28,7 +30,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup mise
         uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151 # v4.0.1
@@ -51,7 +53,7 @@ jobs:
 
           tag_name="${GITHUB_REF_NAME}"
           version="${tag_name#v}"
-          if [ "$tag_name" = "$version" ]; then
+          if [ "$tag_name" = "$version" ] || ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Release tags must start with v, for example v0.1.0." >&2
             exit 1
           fi
@@ -68,39 +70,10 @@ jobs:
           fi
 
           {
-            echo "tag_name=$tag_name"
-            echo "version=$version"
             echo "app_asset_name=fwd-deck-app_${version}_universal.dmg"
             echo "cli_aarch64_asset_name=fwd-deck_${version}_aarch64-apple-darwin.tar.gz"
             echo "cli_x86_64_asset_name=fwd-deck_${version}_x86_64-apple-darwin.tar.gz"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.release.outputs.tag_name }}
-          VERSION: ${{ steps.release.outputs.version }}
-        run: |
-          set -euo pipefail
-
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            exit 0
-          fi
-
-          gh release create "$TAG_NAME" \
-            --title "$TAG_NAME" \
-            --notes "fwd-deck ${VERSION}"
-
-      - name: Verify tap token
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "HOMEBREW_TAP_TOKEN is required to update the Homebrew tap." >&2
-            exit 1
-          fi
 
       - name: Build CLI release binaries
         run: |
@@ -144,9 +117,13 @@ jobs:
             exit 1
           fi
 
-          app_asset_path="$RUNNER_TEMP/$APP_ASSET_NAME"
+          assets="$RUNNER_TEMP/release-assets"
+          mkdir "$assets"
+          echo "artifact=release-assets-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          app_asset_path="$assets/$APP_ASSET_NAME"
           app_checksum_path="$app_asset_path.sha256"
           app_bundle_name="$(basename "$app_path")"
+          test "$app_bundle_name" = "Fwd Deck.app"
           app_staging_dir="$(mktemp -d "$RUNNER_TEMP/fwd-deck-app-dmg.XXXXXX")"
           raw_app_asset_path="$RUNNER_TEMP/raw-$APP_ASSET_NAME"
 
@@ -159,10 +136,9 @@ jobs:
           package_cli_asset() {
             target="$1"
             asset_name="$2"
-            output_prefix="$3"
             binary_path="$GITHUB_WORKSPACE/target/$target/release/fwd-deck"
             staging_dir="$(mktemp -d "$RUNNER_TEMP/fwd-deck-$target.XXXXXX")"
-            asset_path="$RUNNER_TEMP/$asset_name"
+            asset_path="$assets/$asset_name"
             checksum_path="$asset_path.sha256"
 
             if [ ! -x "$binary_path" ]; then
@@ -173,45 +149,94 @@ jobs:
             cp "$binary_path" "$staging_dir/fwd-deck"
             tar -czf "$asset_path" -C "$staging_dir" fwd-deck
             shasum -a 256 "$asset_path" | awk '{ print $1 }' > "$checksum_path"
-
-            {
-              echo "${output_prefix}_asset_path=$asset_path"
-              echo "${output_prefix}_checksum_path=$checksum_path"
-              echo "${output_prefix}_sha256=$(cat "$checksum_path")"
-            } >> "$GITHUB_OUTPUT"
           }
 
-          package_cli_asset "aarch64-apple-darwin" "$CLI_AARCH64_ASSET_NAME" "cli_aarch64"
-          package_cli_asset "x86_64-apple-darwin" "$CLI_X86_64_ASSET_NAME" "cli_x86_64"
+          package_cli_asset "aarch64-apple-darwin" "$CLI_AARCH64_ASSET_NAME"
+          package_cli_asset "x86_64-apple-darwin" "$CLI_X86_64_ASSET_NAME"
 
-          {
-            echo "app_asset_path=$app_asset_path"
-            echo "app_checksum_path=$app_checksum_path"
-            echo "dmg_sha256=$(cat "$app_checksum_path")"
-            echo "app_bundle_name=$app_bundle_name"
-          } >> "$GITHUB_OUTPUT"
+      - name: Store release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.assets.outputs.artifact }}
+          path: ${{ runner.temp }}/release-assets/
+          if-no-files-found: error
+          compression-level: 0
 
-      - name: Upload release assets
+  publish:
+    name: Publish release assets
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      dmg_sha256: ${{ steps.verify.outputs.dmg_sha256 }}
+      cli_aarch64_sha256: ${{ steps.verify.outputs.cli_aarch64_sha256 }}
+      cli_x86_64_sha256: ${{ steps.verify.outputs.cli_x86_64_sha256 }}
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release-assets
+          digest-mismatch: error
+
+      - name: Verify release assets
+        id: verify
         env:
-          APP_ASSET_PATH: ${{ steps.assets.outputs.app_asset_path }}
-          APP_CHECKSUM_PATH: ${{ steps.assets.outputs.app_checksum_path }}
-          CLI_AARCH64_ASSET_PATH: ${{ steps.assets.outputs.cli_aarch64_asset_path }}
-          CLI_AARCH64_CHECKSUM_PATH: ${{ steps.assets.outputs.cli_aarch64_checksum_path }}
-          CLI_X86_64_ASSET_PATH: ${{ steps.assets.outputs.cli_x86_64_asset_path }}
-          CLI_X86_64_CHECKSUM_PATH: ${{ steps.assets.outputs.cli_x86_64_checksum_path }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.release.outputs.tag_name }}
+          HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        working-directory: release-assets
         run: |
           set -euo pipefail
+          if [ "$HAS_TAP_TOKEN" != "true" ]; then
+            echo "HOMEBREW_TAP_TOKEN is required to update the Homebrew tap." >&2
+            exit 1
+          fi
 
-          gh release upload "$TAG_NAME" \
-            "$APP_ASSET_PATH" \
-            "$APP_CHECKSUM_PATH" \
-            "$CLI_AARCH64_ASSET_PATH" \
-            "$CLI_AARCH64_CHECKSUM_PATH" \
-            "$CLI_X86_64_ASSET_PATH" \
-            "$CLI_X86_64_CHECKSUM_PATH"
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
+          verify_asset() {
+            local asset="$1" key="$2" digest
+            test -f "$asset"
+            test ! -L "$asset"
+            test -f "$asset.sha256"
+            test ! -L "$asset.sha256"
+            digest="$(shasum -a 256 "$asset" | awk '{ print $1 }')"
+            test "$digest" = "$(cat "$asset.sha256")"
+            echo "$key=$digest" >> "$GITHUB_OUTPUT"
+          }
+
+          verify_asset "fwd-deck-app_${version}_universal.dmg" dmg_sha256
+          verify_asset "fwd-deck_${version}_aarch64-apple-darwin.tar.gz" cli_aarch64_sha256
+          verify_asset "fwd-deck_${version}_x86_64-apple-darwin.tar.gz" cli_x86_64_sha256
+
+      - name: Publish verified assets
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes "fwd-deck $VERSION"
+          fi
+
+          gh release upload "$GITHUB_REF_NAME" \
+            "fwd-deck-app_${VERSION}_universal.dmg"{,.sha256} \
+            "fwd-deck_${VERSION}_aarch64-apple-darwin.tar.gz"{,.sha256} \
+            "fwd-deck_${VERSION}_x86_64-apple-darwin.tar.gz"{,.sha256}
+
+  tap:
+    name: Update Homebrew tap
+    needs: publish
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
       - name: Setup Homebrew
         uses: Homebrew/actions/setup-homebrew@dc7099b3e807f1e2ecc61f3ecabc840eedd5586a
         with:
@@ -222,17 +247,17 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: ${{ env.TAP_REPOSITORY }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
           path: homebrew-tap
 
       - name: Update Homebrew formula and cask
         working-directory: homebrew-tap
         env:
-          APP_BUNDLE_NAME: ${{ steps.assets.outputs.app_bundle_name }}
-          CLI_AARCH64_SHA256: ${{ steps.assets.outputs.cli_aarch64_sha256 }}
-          CLI_X86_64_SHA256: ${{ steps.assets.outputs.cli_x86_64_sha256 }}
-          DMG_SHA256: ${{ steps.assets.outputs.dmg_sha256 }}
-          VERSION: ${{ steps.release.outputs.version }}
+          APP_BUNDLE_NAME: Fwd Deck.app
+          CLI_AARCH64_SHA256: ${{ needs.publish.outputs.cli_aarch64_sha256 }}
+          CLI_X86_64_SHA256: ${{ needs.publish.outputs.cli_x86_64_sha256 }}
+          DMG_SHA256: ${{ needs.publish.outputs.dmg_sha256 }}
+          VERSION: ${{ needs.publish.outputs.version }}
         run: |
           set -euo pipefail
 
@@ -308,7 +333,8 @@ jobs:
       - name: Commit Homebrew tap update
         working-directory: homebrew-tap
         env:
-          VERSION: ${{ steps.release.outputs.version }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -321,4 +347,4 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/fwd-deck.rb Casks/fwd-deck-app.rb
           git commit -m "fwd-deck $VERSION"
-          git push
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push

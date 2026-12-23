@@ -478,6 +478,8 @@ pub enum ConfigLoadError {
 /// 設定編集時の失敗理由を表現する
 #[derive(Debug, Error)]
 pub enum ConfigEditError {
+    #[error("Invalid SSH configuration: {0}")]
+    InvalidSshField(String),
     #[error(
         "Configuration file was not found: {}",
         format_path_for_display(.path)
@@ -716,7 +718,7 @@ pub fn read_config_override_file(
     )))
 }
 
-/// 指定された設定ファイルへトンネル設定を追加する
+/// SSH引数を検証して指定された設定ファイルにトンネルを追加する。
 pub fn add_tunnel_to_config_file(
     path: &Path,
     kind: ConfigSourceKind,
@@ -724,6 +726,7 @@ pub fn add_tunnel_to_config_file(
 ) -> Result<LoadedConfigFile, ConfigEditError> {
     let mut file = read_config_file_for_edit(path, kind, true)?;
     let tunnel = normalize_tunnel(tunnel);
+    validate_ssh_edit(&tunnel)?;
 
     if file
         .tunnels
@@ -754,7 +757,7 @@ pub fn add_tunnel_to_config_file(
     Ok(file)
 }
 
-/// 指定された設定ファイルへ複数トンネル設定をまとめて追加する
+/// 全件の SSH引数を検証してから指定された設定ファイルにトンネルをまとめて追加する。
 pub fn add_tunnels_to_config_file(
     path: &Path,
     kind: ConfigSourceKind,
@@ -773,6 +776,8 @@ pub fn add_tunnels_to_config_file(
     }
 
     for tunnel in &tunnels {
+        validate_ssh_edit(tunnel)?;
+
         if existing_names.contains_key(&tunnel.name) {
             return Err(ConfigEditError::DuplicateName {
                 path: path.to_path_buf(),
@@ -818,7 +823,7 @@ pub fn remove_tunnel_from_config_file(
     Ok(file)
 }
 
-/// 指定された設定ファイル内のトンネル設定を更新する
+/// SSH引数を検証して指定された設定ファイル内のトンネルを更新する。
 pub fn update_tunnel_in_config_file(
     path: &Path,
     kind: ConfigSourceKind,
@@ -827,6 +832,7 @@ pub fn update_tunnel_in_config_file(
 ) -> Result<LoadedConfigFile, ConfigEditError> {
     let mut file = read_config_file_for_edit(path, kind, false)?;
     let tunnel = normalize_tunnel(tunnel);
+    validate_ssh_edit(&tunnel)?;
     let Some(position) = file
         .tunnels
         .iter()
@@ -878,6 +884,10 @@ pub fn upsert_tunnel_override_in_config_file(
 ) -> Result<Option<LoadedConfigOverrideFile>, ConfigEditError> {
     let mut file = read_config_override_file_for_edit(path, true)?;
     let tunnel_override = normalize_tunnel_override(tunnel_override);
+    if let Some(message) = override_ssh_field_errors(&tunnel_override).next() {
+        return Err(ConfigEditError::InvalidSshField(message));
+    }
+
     let position = unique_tunnel_override_position(&file, path, &tunnel_override.name)?;
 
     if tunnel_override.has_overrides() {
@@ -1050,14 +1060,13 @@ fn tag_matches_normalized(tag: &str, normalized_required: &str) -> bool {
     tag.trim().eq_ignore_ascii_case(normalized_required)
 }
 
-/// 設定内容の意味的な不備を検証する
+/// SSH引数の制約を含む設定内容の意味的な不備を検証する。
 pub fn validate_config(config: &EffectiveConfig) -> ValidationReport {
     let mut report = ValidationReport::valid();
 
     validate_duplicate_names(config, &mut report);
     validate_config_override(config, &mut report);
-    validate_required_fields(config, &mut report);
-    validate_optional_fields(config, &mut report);
+    validate_connection_fields(config, &mut report);
     validate_tags(config, &mut report);
     validate_ports(config, &mut report);
     warn_privileged_local_ports(config, &mut report);
@@ -1066,38 +1075,122 @@ pub fn validate_config(config: &EffectiveConfig) -> ValidationReport {
     report
 }
 
-/// 任意項目が指定された場合の制約を検証する
-fn validate_optional_fields(config: &EffectiveConfig, report: &mut ValidationReport) {
+/// 設定ファイルと起動直前の検証で同じ SSH引数の制約を適用する。
+fn validate_connection_fields(config: &EffectiveConfig, report: &mut ValidationReport) {
     for (source, tunnel) in source_tunnels(config) {
-        if let Some(local_host) = &tunnel.local_host {
-            validate_local_host(source, tunnel, local_host, report);
+        if tunnel.name.trim().is_empty() {
+            report.push(ValidationError::new(
+                source.clone(),
+                Some(tunnel.name.clone()),
+                "name cannot be empty",
+            ));
+        }
+
+        for message in ssh_field_errors(tunnel) {
+            report.push(ValidationError::new(
+                source.clone(),
+                Some(tunnel.name.clone()),
+                message,
+            ));
         }
     }
 }
 
-/// ローカル側の bind address として扱える値かを検証する
-fn validate_local_host(
-    source: &ConfigSource,
-    tunnel: &TunnelConfig,
-    local_host: &str,
-    report: &mut ValidationReport,
-) {
-    if local_host.trim().is_empty() {
-        report.push(ValidationError::new(
-            source.clone(),
-            Some(tunnel.name.clone()),
-            "local_host cannot be empty",
-        ));
-        return;
+fn validate_ssh_edit(tunnel: &TunnelConfig) -> Result<(), ConfigEditError> {
+    if let Some(message) = ssh_field_errors(tunnel).next() {
+        return Err(ConfigEditError::InvalidSshField(message));
     }
 
-    if local_host.chars().any(char::is_whitespace) {
-        report.push(ValidationError::new(
-            source.clone(),
-            Some(tunnel.name.clone()),
-            "local_host cannot contain whitespace",
-        ));
+    Ok(())
+}
+
+/// 設定の保存時と起動前に共通で使う SSH引数の検証エラーを返す。
+pub(crate) fn ssh_field_errors(tunnel: &TunnelConfig) -> impl Iterator<Item = String> {
+    [
+        ("local_host", tunnel.local_host.as_deref()),
+        ("remote_host", Some(tunnel.remote_host.as_str())),
+        ("ssh_user", Some(tunnel.ssh_user.as_str())),
+        ("ssh_host", Some(tunnel.ssh_host.as_str())),
+        ("identity_file", tunnel.identity_file.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(field, value)| ssh_field_error(field, value?))
+}
+
+fn override_ssh_field_errors(tunnel: &TunnelConfigOverride) -> impl Iterator<Item = String> {
+    [
+        ("local_host", tunnel.local_host.as_deref()),
+        ("remote_host", tunnel.remote_host.as_deref()),
+        ("ssh_user", tunnel.ssh_user.as_deref()),
+        ("ssh_host", tunnel.ssh_host.as_deref()),
+        ("identity_file", tunnel.identity_file.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(field, value)| ssh_field_error(field, value?))
+}
+
+fn ssh_field_error(field: &str, value: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        return Some(format!("{field} cannot be empty"));
     }
+
+    if value.chars().any(char::is_control) {
+        return Some(format!("{field} cannot contain control characters"));
+    }
+
+    if field == "identity_file" {
+        return None;
+    }
+
+    if value.chars().any(char::is_whitespace) {
+        return Some(format!("{field} cannot contain whitespace"));
+    }
+
+    let valid = match field {
+        "ssh_user" => {
+            !value.starts_with('-')
+                && value
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "._-+@".contains(c))
+        }
+        "local_host" if value == "*" => true,
+        _ => valid_ssh_host(value),
+    };
+
+    (!valid).then(|| format!("{field} is not a valid SSH argument"))
+}
+
+/// 転送先の区切り文字と混同しないよう、コロンは IPv6アドレスに限って許可する。
+fn valid_ssh_host(value: &str) -> bool {
+    if !value.contains(':') {
+        return !value.starts_with('-')
+            && value
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-".contains(c));
+    }
+
+    let host = unbracket_host(value);
+    let address = match host.split_once('%') {
+        Some((address, zone))
+            if !zone.is_empty()
+                && zone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) =>
+        {
+            address
+        }
+        Some(_) => return false,
+        None => host,
+    };
+
+    address.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// IPv6アドレスを囲む角括弧を取り除く。
+pub(crate) fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// タグが許可された形式で記述されているかを検証する
@@ -1614,27 +1707,8 @@ fn validate_tunnel_override_fields(
 ) {
     let name = &tunnel_override.name;
 
-    if let Some(local_host) = tunnel_override.local_host.as_deref() {
-        if local_host.trim().is_empty() {
-            push_override_error(source, name, "local_host cannot be empty", report);
-        } else if local_host.chars().any(char::is_whitespace) {
-            push_override_error(source, name, "local_host cannot contain whitespace", report);
-        }
-    }
-
-    for (field_name, value) in [
-        ("remote_host", tunnel_override.remote_host.as_deref()),
-        ("ssh_user", tunnel_override.ssh_user.as_deref()),
-        ("ssh_host", tunnel_override.ssh_host.as_deref()),
-    ] {
-        if value.is_some_and(|value| value.trim().is_empty()) {
-            push_override_error(
-                source,
-                name,
-                &format!("{field_name} cannot be empty"),
-                report,
-            );
-        }
+    for message in override_ssh_field_errors(tunnel_override) {
+        push_override_error(source, name, &message, report);
     }
 
     for (field_name, port) in [
@@ -1690,42 +1764,6 @@ fn push_override_error(
         Some(name.to_owned()),
         message,
     ));
-}
-
-/// 必須項目が空文字列ではないことを検証する
-fn validate_required_fields(config: &EffectiveConfig, report: &mut ValidationReport) {
-    for (source, tunnel) in source_tunnels(config) {
-        for (field_name, value) in required_string_fields(tunnel) {
-            validate_non_empty(source, tunnel, field_name, value, report);
-        }
-    }
-}
-
-/// 空文字列を禁止する項目を取得する
-fn required_string_fields(tunnel: &TunnelConfig) -> [(&'static str, &str); 4] {
-    [
-        ("name", tunnel.name.as_str()),
-        ("remote_host", tunnel.remote_host.as_str()),
-        ("ssh_user", tunnel.ssh_user.as_str()),
-        ("ssh_host", tunnel.ssh_host.as_str()),
-    ]
-}
-
-/// 空文字列の項目を検証結果へ追加する
-fn validate_non_empty(
-    source: &ConfigSource,
-    tunnel: &TunnelConfig,
-    field_name: &str,
-    value: &str,
-    report: &mut ValidationReport,
-) {
-    if value.trim().is_empty() {
-        report.push(ValidationError::new(
-            source.clone(),
-            Some(tunnel.name.clone()),
-            format!("{field_name} cannot be empty"),
-        ));
-    }
 }
 
 /// ポート番号が有効範囲であることを検証する
@@ -2189,6 +2227,42 @@ connect_timeout_seconds = 10
         let report = validate_config(&config);
 
         assert!(report.is_valid());
+    }
+
+    #[test]
+    fn validation_accepts_aliases_ipv6_addresses_and_identity_paths_with_spaces() {
+        let mut entry = tunnel("db", 15432);
+        entry.ssh_host = "dev_jump-1".to_owned();
+        entry.local_host = Some("[::1]".to_owned());
+        entry.remote_host = "fe80::1%en0".to_owned();
+        entry.identity_file = Some("~/test keys/key".to_owned());
+        let source = ConfigSource::new(ConfigSourceKind::Local, PathBuf::from("fwd-deck.toml"));
+        let config =
+            EffectiveConfig::new(Vec::new(), vec![ResolvedTunnelConfig::new(source, entry)]);
+
+        assert!(validate_config(&config).is_valid());
+    }
+
+    #[test]
+    fn invalid_ssh_fields_do_not_create_or_modify_files() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("fwd-deck.toml");
+        let mut invalid = tunnel("invalid", 15433);
+        invalid.ssh_host = "bad host".to_owned();
+
+        let added = add_tunnels_to_config_file(
+            &path,
+            ConfigSourceKind::Local,
+            vec![tunnel("db", 15432), invalid],
+        );
+        assert!(matches!(added, Err(ConfigEditError::InvalidSshField(_))));
+        assert!(!path.exists());
+
+        let mut entry = TunnelConfigOverride::new("db".to_owned());
+        entry.identity_file = Some("bad\npath".to_owned());
+        let updated = upsert_tunnel_override_in_config_file(&path, entry);
+        assert!(matches!(updated, Err(ConfigEditError::InvalidSshField(_))));
+        assert!(!path.exists());
     }
 
     /// 空白文字を含む local_host が検証エラーになることを検証する

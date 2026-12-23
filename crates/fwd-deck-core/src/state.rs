@@ -113,10 +113,28 @@ pub struct TunnelState {
     pub source_kind: ConfigSourceKind,
     pub source_path: PathBuf,
     pub started_at_unix_seconds: u64,
+    pub launch: Option<LaunchInfo>,
+}
+
+/// 旧形式の状態と秘密鍵の指定がない起動を区別する。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchInfo {
+    identity_file: Option<String>,
+    identity_base: Option<PathBuf>,
+    pub(crate) process: Option<ProcessIdentity>,
+}
+
+/// OS が報告する起動時刻と実行ファイルを保持する。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcessIdentity {
+    pub(crate) started: String,
+    pub(crate) executable: PathBuf,
 }
 
 impl TunnelState {
-    /// 起動結果から状態情報を初期化する
+    /// 起動時の接続設定を記録する。停止に必要なプロセスの識別情報は子プロセスから別途取得する。
     pub fn from_resolved_tunnel(
         resolved: &ResolvedTunnelConfig,
         pid: u32,
@@ -138,7 +156,36 @@ impl TunnelState {
             source_kind: resolved.source.kind,
             source_path: resolved.source.path.clone(),
             started_at_unix_seconds,
+            launch: Some(LaunchInfo {
+                identity_file: tunnel.identity_file.clone(),
+                identity_base: tunnel.identity_file.as_deref().and_then(identity_file_base),
+                process: None,
+            }),
         }
+    }
+
+    /// 前回起動時と接続条件が一致する場合に限り自動復旧を許可する。
+    pub fn allows_auto_recovery(&self, resolved: &ResolvedTunnelConfig) -> bool {
+        let Some(launch) = &self.launch else {
+            return false;
+        };
+
+        let tunnel = &resolved.tunnel;
+        tunnel.enabled
+            && self.name == tunnel.name
+            && self.ssh_user == tunnel.ssh_user
+            && self.ssh_host == tunnel.ssh_host
+            && self.ssh_port == tunnel.ssh_port
+            && self.local_host == tunnel.effective_local_host()
+            && self.local_port == tunnel.local_port
+            && self.remote_host == tunnel.remote_host
+            && self.remote_port == tunnel.remote_port
+            && launch.identity_file == tunnel.identity_file
+            && tunnel.identity_file.as_deref().is_none_or(|path| {
+                Path::new(path).is_absolute()
+                    || identity_file_base(path)
+                        .is_some_and(|base| launch.identity_base.as_ref() == Some(&base))
+            })
     }
 
     /// legacy state に欠けている runtime ID を補完する
@@ -147,6 +194,21 @@ impl TunnelState {
             self.runtime_id = tunnel_runtime_id(self.source_kind, &self.source_path, &self.name);
         }
     }
+}
+
+/// 同じ相対パスでも CLI とアプリで別の鍵を参照する場合があるため、基準ディレクトリも照合する。
+fn identity_file_base(path: &str) -> Option<PathBuf> {
+    if Path::new(path).is_absolute() {
+        return None;
+    }
+
+    let base = if path.starts_with("~/") {
+        PathBuf::from(env::var_os("HOME")?)
+    } else {
+        env::current_dir().ok()?
+    };
+
+    (base.is_absolute() && base.to_str().is_some()).then_some(base)
 }
 
 /// 状態ファイル操作時の失敗理由を表現する
@@ -399,7 +461,24 @@ started_at_unix_seconds = 1700000000
         let loaded = read_state_file(&state_path).expect("read legacy state file");
 
         assert_eq!(loaded.tunnels[0].name, "db");
+        assert!(loaded.tunnels[0].launch.is_none());
         assert!(!loaded.tunnels[0].runtime_id.is_empty());
+    }
+
+    #[test]
+    fn recovery_requires_the_original_base_for_relative_identity_paths() {
+        let source = ConfigSource::new(ConfigSourceKind::Local, PathBuf::from("fwd-deck.toml"));
+        let mut resolved = ResolvedTunnelConfig::new(source, test_tunnel("db"));
+        resolved.tunnel.identity_file = Some("keys/test".to_owned());
+        let mut state = TunnelState::from_resolved_tunnel(&resolved, 1000, 1);
+        assert!(state.allows_auto_recovery(&resolved));
+
+        let different_base = TempDir::new().unwrap();
+        state.launch.as_mut().unwrap().identity_base = Some(different_base.path().to_owned());
+
+        assert!(!state.allows_auto_recovery(&resolved));
+        state.launch.as_mut().unwrap().identity_base = None;
+        assert!(!state.allows_auto_recovery(&resolved));
     }
 
     /// 同じ runtime ID の状態が追加ではなく更新されることを検証する
@@ -455,23 +534,27 @@ started_at_unix_seconds = 1700000000
     ) -> TunnelState {
         let resolved = ResolvedTunnelConfig::new(
             ConfigSource::new(source_kind, source_path),
-            TunnelConfig {
-                name: name.to_owned(),
-                enabled: true,
-                description: None,
-                tags: Vec::new(),
-                local_host: None,
-                local_port: 15432,
-                remote_host: "127.0.0.1".to_owned(),
-                remote_port: 5432,
-                ssh_user: "user".to_owned(),
-                ssh_host: "bastion.example.com".to_owned(),
-                ssh_port: None,
-                identity_file: None,
-                timeouts: crate::TimeoutConfig::default(),
-            },
+            test_tunnel(name),
         );
 
         TunnelState::from_resolved_tunnel(&resolved, pid, 1_700_000_000)
+    }
+
+    fn test_tunnel(name: &str) -> TunnelConfig {
+        TunnelConfig {
+            name: name.to_owned(),
+            enabled: true,
+            description: None,
+            tags: Vec::new(),
+            local_host: None,
+            local_port: 15432,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 5432,
+            ssh_user: "user".to_owned(),
+            ssh_host: "bastion.example.com".to_owned(),
+            ssh_port: None,
+            identity_file: None,
+            timeouts: crate::TimeoutConfig::default(),
+        }
     }
 }

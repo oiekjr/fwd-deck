@@ -259,6 +259,30 @@ fn validate_json_outputs_validation_report() {
     );
 }
 
+#[test]
+fn validate_rejects_option_like_user_in_shared_configuration() {
+    let workspace = TestWorkspace::new();
+    workspace.write_config(&valid_config().replace("ec2-user", "-invalid"));
+
+    let output = workspace.run(["validate"]);
+
+    assert!(!output.status.success());
+    output.assert_stderr_contains("ssh_user");
+}
+
+#[test]
+fn dry_run_rejects_invalid_forwarding_host_in_override() {
+    let workspace = TestWorkspace::new();
+    workspace.write_config(valid_config());
+    workspace.write_override("[[tunnels]]\nname = 'dev-db'\nremote_host = 'db:port'\n");
+
+    let output = workspace.run(["start", "dev-db", "--dry-run"]);
+
+    assert!(!output.status.success());
+    output.assert_stderr_contains("remote_host");
+    assert!(!workspace.state_path().exists());
+}
+
 /// validate が重複 local_port を失敗として扱うことを検証する
 #[test]
 fn validate_fails_for_duplicate_local_port() {

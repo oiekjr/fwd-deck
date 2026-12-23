@@ -2324,13 +2324,14 @@ fn watch_command(
 
     print_watch_started(&names, interval_seconds);
     let interval = Duration::from_secs(interval_seconds);
+    let mut paused = HashSet::new();
 
     loop {
         let statuses = tunnel_statuses(state_path)?;
-        let stale_runtime_ids = watched_stale_runtime_ids(&statuses, &runtime_ids, scope);
+        let stale = watched_stale_states(&statuses, &runtime_ids, scope);
 
-        if !stale_runtime_ids.is_empty() {
-            recover_watch_stale_tunnels(config, state_path, &stale_runtime_ids)?;
+        if !stale.is_empty() {
+            recover_watch_stale_tunnels(config, state_path, &stale, &mut paused);
         }
 
         thread::sleep(interval);
@@ -3703,12 +3704,12 @@ fn stale_runtime_ids(
         .collect()
 }
 
-/// watch 対象の stale なトンネル runtime ID を取得する
-fn watched_stale_runtime_ids(
-    statuses: &[TunnelRuntimeStatus],
+/// watch 対象の stale なトンネルを起動時の設定とともに取得する。
+fn watched_stale_states<'a>(
+    statuses: &'a [TunnelRuntimeStatus],
     runtime_ids: &[String],
     scope: Option<ConfigScopeArg>,
-) -> Vec<String> {
+) -> Vec<&'a TunnelState> {
     let requested_runtime_ids = runtime_id_set(runtime_ids);
 
     statuses
@@ -3720,7 +3721,7 @@ fn watched_stale_runtime_ids(
                 .as_ref()
                 .is_none_or(|runtime_ids| runtime_ids.contains(status.state.runtime_id.as_str()))
         })
-        .map(|status| status.state.runtime_id.clone())
+        .map(|status| &status.state)
         .collect()
 }
 
@@ -3728,15 +3729,13 @@ fn watched_stale_runtime_ids(
 fn recover_watch_stale_tunnels(
     config: &EffectiveConfig,
     state_path: &Path,
-    runtime_ids: &[String],
-) -> Result<(), CliError> {
-    if runtime_ids.is_empty() {
-        return Ok(());
-    }
-
+    stale: &[&TunnelState],
+    paused: &mut HashSet<String>,
+) {
     let tunnels_by_runtime_id = tunnel_index_by_runtime_id(config);
     let mut pending = Vec::new();
-    for runtime_id in runtime_ids {
+    for state in stale {
+        let runtime_id = &state.runtime_id;
         let Some(tunnel) = tunnels_by_runtime_id.get(runtime_id.as_str()).copied() else {
             restart_pending_tunnels(&mut pending, state_path);
             eprintln!(
@@ -3749,11 +3748,21 @@ fn recover_watch_stale_tunnels(
             continue;
         };
 
+        if !state.allows_auto_recovery(tunnel) {
+            if paused.insert(runtime_id.clone()) {
+                eprintln!(
+                    "Auto recovery paused for {}. Review the configuration and start manually, then restart watch.",
+                    tunnel.tunnel.name
+                );
+            }
+            continue;
+        }
+
+        paused.remove(runtime_id);
         queue_recovery(&mut pending, tunnel, state_path);
     }
 
     restart_pending_tunnels(&mut pending, state_path);
-    Ok(())
 }
 
 /// 同じトンネルの重複指定は先の復旧結果を保存してから処理する。
@@ -4934,8 +4943,12 @@ mod tests {
             runtime_status("search", ProcessState::Stale),
         ];
 
-        let ids = watched_stale_runtime_ids(&statuses, &[], None);
+        let watched = watched_stale_states(&statuses, &[], None);
 
+        let ids = watched
+            .into_iter()
+            .map(|state| state.runtime_id.clone())
+            .collect::<Vec<_>>();
         assert_eq!(ids, vec![runtime_id("db"), runtime_id("search")]);
     }
 
@@ -4948,13 +4961,32 @@ mod tests {
             runtime_status("search", ProcessState::Running),
         ];
 
-        let ids = watched_stale_runtime_ids(
+        let watched = watched_stale_states(
             &statuses,
             &[runtime_id("cache"), runtime_id("search")],
             None,
         );
 
+        let ids = watched
+            .into_iter()
+            .map(|state| state.runtime_id.clone())
+            .collect::<Vec<_>>();
         assert_eq!(ids, vec![runtime_id("cache")]);
+    }
+
+    #[test]
+    fn watch_pauses_changed_connection_without_starting_a_process() {
+        let config = effective_config_with_tunnels(vec![tunnel("db", 15432)]);
+        let mut state = TunnelState::from_resolved_tunnel(&config.tunnels[0], 1000, 1);
+        state.local_port = 15433;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("state.toml");
+        let mut paused = HashSet::new();
+
+        recover_watch_stale_tunnels(&config, &path, &[&state], &mut paused);
+
+        assert!(paused.contains(&state.runtime_id));
+        assert!(!path.exists());
     }
 
     /// トンネル状態一覧が ID 昇順に整列されることを検証する
@@ -5575,6 +5607,7 @@ mod tests {
                 source_kind: ConfigSourceKind::Local,
                 source_path: PathBuf::from("fwd-deck.toml"),
                 started_at_unix_seconds: 1_700_000_000,
+                launch: None,
             },
             process_state,
         }

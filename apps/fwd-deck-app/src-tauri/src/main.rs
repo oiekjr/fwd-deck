@@ -7679,15 +7679,26 @@ fn auto_recover_from_loaded_statuses<F>(
 where
     F: FnOnce(&[AutoRecoverTarget], &mut AutoRecoverWorkerState, u64) -> AutoRecoverReport,
 {
-    let mut report = confirm_auto_recover_pending(worker_state, statuses, now);
-    let targets = auto_recover_targets_from_statuses(
+    let mut report = AutoRecoverReport::default();
+    let mut targets = auto_recover_targets_from_statuses(
         runtime_paths,
         &config_with_validation.config,
         statuses,
-    )?
-    .into_iter()
-    .filter(|target| auto_recover_target_is_retryable(worker_state, target, now))
-    .collect::<Vec<_>>();
+        &mut report,
+    )?;
+
+    // 再試行中に接続設定が変わった場合は以前の失敗通知と区別し、手動起動の案内を一度だけ表示する。
+    for paused in &report.failed {
+        let id = &paused.runtime_id;
+        if worker_state.backoffs.contains_key(id)
+            || worker_state.pending_confirmations.contains_key(id)
+        {
+            worker_state.reset_runtime(id);
+        }
+    }
+
+    report.extend(confirm_auto_recover_pending(worker_state, statuses, now));
+    targets.retain(|target| auto_recover_target_is_retryable(worker_state, target, now));
 
     if targets.is_empty() {
         return Ok((
@@ -7723,7 +7734,7 @@ fn collect_auto_recover_targets(
 ) -> Result<Vec<AutoRecoverTarget>, AppError> {
     let statuses = load_scoped_runtime_statuses(paths)?;
 
-    auto_recover_targets_from_statuses(paths, config, &statuses)
+    auto_recover_targets_from_statuses(paths, config, &statuses, &mut AutoRecoverReport::default())
 }
 
 /// runtime 状態一覧から自動復旧対象だけを抽出する
@@ -7731,6 +7742,7 @@ fn auto_recover_targets_from_statuses(
     paths: &RuntimePaths,
     config: &EffectiveConfig,
     statuses: &[ScopedRuntimeStatus],
+    report: &mut AutoRecoverReport,
 ) -> Result<Vec<AutoRecoverTarget>, AppError> {
     let watched_runtime_ids = paths
         .preferences
@@ -7758,6 +7770,16 @@ fn auto_recover_targets_from_statuses(
         let Some(tunnel) = lookup.by_runtime_id(runtime_id) else {
             continue;
         };
+
+        if !status.status.state.allows_auto_recovery(tunnel) {
+            report.failed.push(AutoRecoverOperationFailure {
+                id: runtime_status_key(status.runtime_scope, &status.status.state.name),
+                runtime_id: runtime_id.to_owned(),
+                message: "前回の接続設定と照合できません。設定を確認して手動で起動してください。"
+                    .to_owned(),
+            });
+            continue;
+        }
 
         targets.push(AutoRecoverTarget {
             id: status.status.state.name.clone(),
@@ -8637,6 +8659,82 @@ mod tests {
         assert_eq!(report, AutoRecoverReport::default());
         assert!(model.local_tunnel_items[0].checked);
         assert_eq!(model.icon_kind, TrayIconKind::Active);
+    }
+
+    #[test]
+    fn auto_recover_requires_manual_start_after_connection_change() {
+        let (paths, config, mut statuses) = auto_recover_snapshot_for_test(ProcessState::Stale);
+        statuses[0].status.state.ssh_host = "previous.example.com".to_owned();
+        let mut worker = AutoRecoverWorkerState::default();
+
+        let (report, model) = auto_recover_from_loaded_statuses(
+            &paths,
+            &config,
+            &statuses,
+            &mut worker,
+            100,
+            |_, _, _| panic!("unapproved connection must not restart"),
+        )
+        .unwrap();
+
+        assert!(model.is_some());
+        assert!(worker.backoffs.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].message.contains("手動で起動"));
+        assert!(auto_recover_notification_event(&mut worker, report.clone()).is_some());
+        assert!(auto_recover_notification_event(&mut worker, report).is_none());
+
+        statuses[0].status.state =
+            TunnelState::from_resolved_tunnel(&config.config.tunnels[0], 1000, 2);
+        let targets = auto_recover_targets_from_statuses(
+            &paths,
+            &config.config,
+            &statuses,
+            &mut AutoRecoverReport::default(),
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 1);
+    }
+
+    #[test]
+    fn changed_connection_supersedes_retry_notification_and_pending_check() {
+        let (paths, config, mut statuses) = auto_recover_snapshot_for_test(ProcessState::Stale);
+        let mut worker = AutoRecoverWorkerState::default();
+        let id = statuses[0].status.state.runtime_id.clone();
+        let previous = AutoRecoverOperationFailure {
+            id: "workspace:db".to_owned(),
+            runtime_id: id.clone(),
+            message: "retry scheduled".to_owned(),
+        };
+        worker.notification.insert_failure_notification(&previous);
+        schedule_auto_recover_backoff(&mut worker, &id, 100);
+        let target = auto_recover_targets_from_statuses(
+            &paths,
+            &config.config,
+            &statuses,
+            &mut AutoRecoverReport::default(),
+        )
+        .unwrap()
+        .remove(0);
+        mark_auto_recover_confirmation_pending(&mut worker, &target, 200);
+        statuses[0].status.state.remote_port += 1;
+
+        let (report, _) = auto_recover_from_loaded_statuses(
+            &paths,
+            &config,
+            &statuses,
+            &mut worker,
+            210,
+            |_, _, _| panic!("changed connection must remain paused"),
+        )
+        .unwrap();
+
+        assert!(worker.pending_confirmations.is_empty());
+        assert!(worker.backoffs.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        let event = auto_recover_notification_event(&mut worker, report.clone()).unwrap();
+        assert!(event.detail.unwrap().contains("手動で起動"));
+        assert!(auto_recover_notification_event(&mut worker, report).is_none());
     }
 
     /// バックオフ中は復旧を行わず同じ stale 状態をトレイへ渡すことを検証する
@@ -11436,8 +11534,13 @@ hide_tracked_runtime_bar = true
             ),
         ];
 
-        let targets = auto_recover_targets_from_statuses(&paths, &config, &statuses)
-            .expect("collect targets");
+        let targets = auto_recover_targets_from_statuses(
+            &paths,
+            &config,
+            &statuses,
+            &mut AutoRecoverReport::default(),
+        )
+        .expect("collect targets");
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].id, "watched-stale");
@@ -11479,22 +11582,16 @@ hide_tracked_runtime_bar = true
                     other_config_path,
                     u32::MAX,
                 ),
-                tunnel_state(
-                    "global-db",
-                    ConfigSourceKind::Global,
-                    global_config_path,
-                    u32::MAX,
-                ),
+                TunnelState::from_resolved_tunnel(&global, u32::MAX, 1),
             ]),
         )
         .expect("write global state");
         write_state_file(
             &workspace_state_path,
-            &state_file(vec![tunnel_state(
-                "active-db",
-                ConfigSourceKind::Local,
-                active_config_path.clone(),
+            &state_file(vec![TunnelState::from_resolved_tunnel(
+                &active,
                 u32::MAX,
+                1,
             )]),
         )
         .expect("write workspace state");
@@ -12362,6 +12459,7 @@ hide_tracked_runtime_bar = true
             source_kind,
             source_path,
             started_at_unix_seconds: 1_700_000_000,
+            launch: None,
         }
     }
 

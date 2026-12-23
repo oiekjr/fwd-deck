@@ -17,8 +17,9 @@ use thiserror::Error;
 
 use crate::{
     ResolvedTimeoutConfig, ResolvedTunnelConfig, TunnelState, TunnelStateFile,
+    config::{ssh_field_errors, unbracket_host},
     state::{
-        StateFileError, normalize_runtime_source_path, read_state_file,
+        ProcessIdentity, StateFileError, normalize_runtime_source_path, read_state_file,
         runtime_id_for_resolved_tunnel, tunnel_runtime_id_from_normalized_source_path,
         write_state_file,
     },
@@ -167,7 +168,7 @@ pub enum TunnelRuntimeError {
     },
 }
 
-/// トンネルを開始して状態ファイルへ保存する
+/// トンネルを開始し、接続設定とプロセスの識別情報を状態ファイルに保存する。
 pub fn start_tunnel(
     resolved: &ResolvedTunnelConfig,
     state_path: &Path,
@@ -175,7 +176,7 @@ pub fn start_tunnel(
     start_tunnel_with_options(resolved, state_path, StartTunnelOptions::default())
 }
 
-/// トンネルを指定オプションで開始して状態ファイルへ保存する
+/// 指定オプションで起動し、プロセスの識別情報を取得できない場合は起動を取り消す。
 pub fn start_tunnel_with_options(
     resolved: &ResolvedTunnelConfig,
     state_path: &Path,
@@ -374,7 +375,7 @@ fn start_tunnel_jobs<F>(
         );
         let now = Instant::now();
 
-        pending.retain(|start| {
+        pending.retain_mut(|start| {
             let resolved = &jobs[start.job_index].resolved;
             let local_port = resolved.tunnel.local_port;
             let is_listening = local_port_processes
@@ -386,7 +387,7 @@ fn start_tunnel_jobs<F>(
             }
 
             completed[start.job_index] =
-                Some(Ok(started_tunnel_from_child(resolved, start.child.id())));
+                Some(started_tunnel_from_child(resolved, &mut start.child));
             false
         });
         report_completed_start_results(
@@ -533,7 +534,7 @@ fn tunnel_statuses_from_state_file(
         .collect()
 }
 
-/// トンネルを停止して状態ファイルから削除する
+/// 起動時のプロセスと照合できた場合だけ停止し、停止済みの状態を削除する。
 pub fn stop_tunnel(
     runtime_id: &str,
     state_path: &Path,
@@ -547,7 +548,7 @@ pub fn stop_tunnel(
     Ok(stopped)
 }
 
-/// 複数トンネルを状態ファイル単位で停止する
+/// 状態ファイル単位で複数のトンネルを停止し、照合に失敗した状態は保持する。
 pub fn stop_tunnels(
     runtime_ids: &[String],
     state_path: &Path,
@@ -555,7 +556,7 @@ pub fn stop_tunnels(
     stop_tunnels_with_progress(runtime_ids, state_path, |_index, _result| {})
 }
 
-/// 複数トンネルを状態ファイル単位で停止し、各結果確定時に通知する
+/// トンネルごとに照合と停止の結果を通知し、失敗した状態は保持する。
 pub fn stop_tunnels_with_progress<F>(
     runtime_ids: &[String],
     state_path: &Path,
@@ -832,7 +833,7 @@ fn process_state_from_probe(
     }
 }
 
-/// SSH 起動コマンドの引数を構築する
+/// 検証済みの設定から接続先の前にオプション終端を置いた SSH起動引数を構築する。
 pub fn build_ssh_command_args(resolved: &ResolvedTunnelConfig) -> Vec<String> {
     build_ssh_args(resolved)
 }
@@ -843,9 +844,9 @@ fn build_ssh_args(resolved: &ResolvedTunnelConfig) -> Vec<String> {
     let timeouts = resolved.timeouts;
     let local_forward = format!(
         "{}:{}:{}:{}",
-        tunnel.effective_local_host(),
+        forward_host(tunnel.effective_local_host()),
         tunnel.local_port,
-        tunnel.remote_host,
+        forward_host(&tunnel.remote_host),
         tunnel.remote_port
     );
     let mut args = vec![
@@ -875,9 +876,23 @@ fn build_ssh_args(resolved: &ResolvedTunnelConfig) -> Vec<String> {
         args.push(expand_home_path(identity_file));
     }
 
-    args.push(format!("{}@{}", tunnel.ssh_user, tunnel.ssh_host));
+    args.push("--".to_owned());
+    args.push(format!(
+        "{}@{}",
+        tunnel.ssh_user,
+        unbracket_host(&tunnel.ssh_host)
+    ));
 
     args
+}
+
+/// OpenSSH の -L では IPv6アドレスを角括弧で囲む。
+fn forward_host(host: &str) -> String {
+    if host.contains(':') {
+        return format!("[{}]", unbracket_host(host));
+    }
+
+    host.to_owned()
 }
 
 /// 起動後の早期終了確認までの待機時間を取得する
@@ -907,14 +922,33 @@ fn start_tunnel_without_state_write(
     let mut child = spawn_ssh_tunnel_with_options(resolved, options)?;
     wait_for_tunnel_readiness(&mut child, resolved)?;
 
-    Ok(started_tunnel_from_child(resolved, child.id()))
+    started_tunnel_from_child(resolved, &mut child)
 }
 
-/// 起動確認済みの子プロセスからトンネル状態を生成する
-fn started_tunnel_from_child(resolved: &ResolvedTunnelConfig, pid: u32) -> StartedTunnel {
-    StartedTunnel {
-        state: TunnelState::from_resolved_tunnel(resolved, pid, current_unix_seconds()),
-    }
+/// 停止対象を後から照合できなければ、所有している子プロセスを起動中に回収する。
+fn started_tunnel_from_child(
+    resolved: &ResolvedTunnelConfig,
+    child: &mut Child,
+) -> Result<StartedTunnel, TunnelRuntimeError> {
+    let pid = child.id();
+    let process = process_identity(pid).map_err(|source| {
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+
+        TunnelRuntimeError::StartupCheck {
+            name: resolved.tunnel.name.clone(),
+            source,
+        }
+    })?;
+
+    let mut state = TunnelState::from_resolved_tunnel(resolved, pid, current_unix_seconds());
+    state
+        .launch
+        .as_mut()
+        .expect("new state has launch info")
+        .process = Some(process);
+    Ok(StartedTunnel { state })
 }
 
 /// SSH プロセスの早期終了と local port のLISTEN状態を確認する
@@ -1026,12 +1060,19 @@ fn apply_detach_to_command(_command: &mut Command, _detach: bool) -> io::Result<
     Ok(())
 }
 
-/// ローカル側エンドポイントを利用できるかを検証する
+/// 名前解決やポートの確保に先立って SSH引数を検証する。
 fn ensure_local_endpoint_available(
     resolved: &ResolvedTunnelConfig,
 ) -> Result<(), TunnelRuntimeError> {
     let tunnel = &resolved.tunnel;
-    let local_host = tunnel.effective_local_host();
+    if let Some(message) = ssh_field_errors(tunnel).next() {
+        return Err(TunnelRuntimeError::Spawn {
+            name: tunnel.name.clone(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, message),
+        });
+    }
+
+    let local_host = unbracket_host(tunnel.effective_local_host());
     let local_port = tunnel.local_port;
 
     TcpListener::bind((local_host, local_port))
@@ -1275,9 +1316,109 @@ fn process_is_running(pid: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// 追跡を開始したプロセスと照合できない場合は状態を残して停止を拒否する。
+fn stop_process(state: &TunnelState) -> Result<(), TunnelRuntimeError> {
+    let expected = state
+        .launch
+        .as_ref()
+        .and_then(|launch| launch.process.as_ref());
+    if state.pid == 0 || expected.is_none() || process_identity(state.pid).ok().as_ref() != expected
+    {
+        return Err(TunnelRuntimeError::Stop {
+            name: state.name.clone(),
+            pid: state.pid,
+            source: io::Error::other(
+                "process identity could not be verified; check the process manually",
+            ),
+        });
+    }
+
+    terminate_process(state)
+}
+
+#[cfg(target_os = "macos")]
+fn process_identity(pid: u32) -> io::Result<ProcessIdentity> {
+    unsafe extern "C" {
+        fn fwd_deck_process_identity(
+            pid: libc::pid_t,
+            seconds: *mut u64,
+            micros: *mut u64,
+            path: *mut u8,
+            capacity: u32,
+        ) -> bool;
+    }
+
+    let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+    let mut seconds = 0;
+    let mut micros = 0;
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: 出力先は呼び出し中有効で、配列の実際の長さを渡す。
+    let found = unsafe {
+        fwd_deck_process_identity(
+            pid,
+            &mut seconds,
+            &mut micros,
+            path.as_mut_ptr(),
+            path.len() as u32,
+        )
+    };
+    if !found {
+        return Err(io::Error::other("cannot inspect process identity"));
+    }
+
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
+    Ok(ProcessIdentity {
+        started: format!("{seconds}.{micros:06}"),
+        executable: PathBuf::from(path.to_str().map_err(io::Error::other)?),
+    })
+}
+
+/// Linux の起動時刻はブートからの経過時間なのでブート ID と組み合わせる。
+#[cfg(target_os = "linux")]
+fn process_identity(pid: u32) -> io::Result<ProcessIdentity> {
+    let executable = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // comm（第2フィールド）には空白や閉じ括弧が含まれ得る。starttime は第22フィールド。
+    let ticks = stat
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(22 - 3))
+        .ok_or_else(|| io::Error::other("missing process start time"))?
+        .parse::<u64>()
+        .map_err(io::Error::other)?;
+
+    Ok(ProcessIdentity {
+        started: format!("{}:{ticks}", boot.trim()),
+        executable,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_identity(pid: u32) -> io::Result<ProcessIdentity> {
+    let read_field = |field: &str| -> io::Result<String> {
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", field])
+            .env("LC_ALL", "C")
+            .output()?;
+        let value = std::str::from_utf8(&output.stdout)
+            .map_err(io::Error::other)?
+            .trim();
+        if !output.status.success() || value.is_empty() {
+            return Err(io::Error::other("cannot inspect process identity"));
+        }
+
+        Ok(value.to_owned())
+    };
+
+    Ok(ProcessIdentity {
+        started: read_field("lstart=")?,
+        executable: PathBuf::from(read_field("comm=")?),
+    })
+}
+
 /// プロセスへ終了シグナルを送信する
 #[cfg(unix)]
-fn stop_process(state: &TunnelState) -> Result<(), TunnelRuntimeError> {
+fn terminate_process(state: &TunnelState) -> Result<(), TunnelRuntimeError> {
     let pid = libc::pid_t::try_from(state.pid).map_err(|_| TunnelRuntimeError::Stop {
         name: state.name.clone(),
         pid: state.pid,
@@ -1301,7 +1442,7 @@ fn stop_process(state: &TunnelState) -> Result<(), TunnelRuntimeError> {
 
 /// プロセスへ終了シグナルを送信する
 #[cfg(not(unix))]
-fn stop_process(state: &TunnelState) -> Result<(), TunnelRuntimeError> {
+fn terminate_process(state: &TunnelState) -> Result<(), TunnelRuntimeError> {
     Command::new("kill")
         .arg("-TERM")
         .arg(state.pid.to_string())
@@ -1371,6 +1512,102 @@ mod tests {
         assert!(args.contains(&"127.0.0.1:15432:db.internal:5432".to_owned()));
         assert!(args.contains(&"ConnectTimeout=15".to_owned()));
         assert!(args.contains(&"user@bastion.example.com".to_owned()));
+    }
+
+    #[test]
+    fn ssh_args_delimit_destination_and_bracket_ipv6_once() {
+        let mut resolved = resolved_tunnel();
+        resolved.tunnel.local_host = Some("[::1]".to_owned());
+        resolved.tunnel.remote_host = "2001:db8::1".to_owned();
+        resolved.tunnel.ssh_host = "dev_jump-1".to_owned();
+
+        let args = build_ssh_command_args(&resolved);
+
+        assert_eq!(&args[args.len() - 2..], ["--", "user@dev_jump-1"]);
+        assert!(args.contains(&"[::1]:15432:[2001:db8::1]:5432".to_owned()));
+    }
+
+    #[test]
+    fn startup_requires_valid_ssh_fields_before_binding() {
+        let mut resolved = resolved_tunnel();
+        resolved.tunnel.ssh_user = "-invalid".to_owned();
+
+        let result = ensure_local_endpoint_available(&resolved);
+
+        assert!(
+            matches!(result, Err(TunnelRuntimeError::Spawn { source, .. }) if source.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn auto_recovery_checks_every_connection_field_and_requires_launch_info() {
+        let resolved = resolved_tunnel();
+        let mut state = TunnelState::from_resolved_tunnel(&resolved, 1000, 1);
+        let changes: [fn(&mut crate::TunnelConfig); 9] = [
+            |t| t.local_host = Some("0.0.0.0".to_owned()),
+            |t| t.local_port += 1,
+            |t| t.remote_host.push_str(".changed"),
+            |t| t.remote_port += 1,
+            |t| t.ssh_user.push('2'),
+            |t| t.ssh_host.push_str(".changed"),
+            |t| t.ssh_port = Some(2222),
+            |t| t.identity_file = Some("other-key".to_owned()),
+            |t| t.enabled = false,
+        ];
+
+        for change in changes {
+            let mut updated = resolved.clone();
+            change(&mut updated.tunnel);
+            assert!(!state.allows_auto_recovery(&updated));
+        }
+
+        let mut renamed_description = resolved.clone();
+        renamed_description.tunnel.description = Some("new description".to_owned());
+        assert!(state.allows_auto_recovery(&renamed_description));
+        state.launch = None;
+        assert!(!state.allows_auto_recovery(&resolved));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_requires_matching_os_start_time_and_executable() {
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let started = started_tunnel_from_child(&resolved_tunnel(), &mut child).unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.toml");
+        let mut file = TunnelStateFile::new();
+        file.upsert(started.state);
+        write_state_file(&path, &file).unwrap();
+        let state = read_state_file(&path).unwrap().tunnels.remove(0);
+
+        let mut changed = state.clone();
+        changed
+            .launch
+            .as_mut()
+            .unwrap()
+            .process
+            .as_mut()
+            .unwrap()
+            .started
+            .push('0');
+        assert!(stop_process(&changed).is_err());
+        let mut changed = state.clone();
+        changed
+            .launch
+            .as_mut()
+            .unwrap()
+            .process
+            .as_mut()
+            .unwrap()
+            .executable = PathBuf::from("other");
+        assert!(stop_process(&changed).is_err());
+        changed.launch = None;
+        assert!(stop_process(&changed).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+
+        stop_process(&state).unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
 
     /// SSH 起動引数が解決済みタイムアウト設定から生成されることを検証する

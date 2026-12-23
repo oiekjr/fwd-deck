@@ -940,6 +940,61 @@ fn status_displays_running_when_tracked_pid_listens_on_local_port() {
     output.assert_stdout_contains("RUNNING");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn status_confirms_running_listener_without_external_commands() {
+    let workspace = TestWorkspace::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    workspace.write_state(&state_file(
+        process::id(),
+        listener.local_addr().unwrap().port(),
+    ));
+
+    let output = workspace
+        .command(["--state", workspace.state_path_str(), "status"])
+        .env("PATH", workspace.path())
+        .output()
+        .unwrap();
+    let output = CommandOutput::from_output(output);
+
+    assert!(output.status.success());
+    output.assert_stdout_contains("RUNNING");
+}
+
+#[test]
+fn recover_reports_each_unavailable_port_in_order() {
+    let workspace = TestWorkspace::new();
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_port = first.local_addr().unwrap().port();
+    let second_port = second.local_addr().unwrap().port();
+    workspace.write_config(&format!(
+        "{}\n{}",
+        single_tunnel_config("first", first_port),
+        single_tunnel_config("second", second_port)
+    ));
+    let state = format!(
+        "{}\n{}",
+        state_file(u32::MAX, first_port).replace("dev-db", "first"),
+        state_file(u32::MAX, second_port).replace("dev-db", "second")
+    );
+    workspace.write_state(&state);
+
+    let output = workspace.run(["--state", workspace.state_path_str(), "recover"]);
+
+    assert!(!output.status.success());
+    let first_failure = output
+        .stderr
+        .find("Local endpoint is not available: first")
+        .unwrap();
+    let second_failure = output
+        .stderr
+        .find("Local endpoint is not available: second")
+        .unwrap();
+    assert!(first_failure < second_failure);
+    assert_eq!(fs::read_to_string(&workspace.state_path).unwrap(), state);
+}
+
 /// status が記録PIDだけ存在する状態をSTALEとして表示することを検証する
 #[test]
 fn status_displays_stale_when_tracked_pid_does_not_listen_on_local_port() {

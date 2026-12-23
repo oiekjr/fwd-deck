@@ -25,8 +25,8 @@ use fwd_deck_core::{
     format_path_for_display, generate_import_tunnel_name, load_effective_config,
     normalize_runtime_source_path, normalize_tag, parse_ssh_args, parse_ssh_command,
     read_config_file, remove_tunnel_and_override_from_config_files, runtime_id_for_resolved_tunnel,
-    start_tunnel_with_options, start_tunnels_with_options, stop_tunnels as stop_tunnels_core,
-    tag_is_valid, tunnel_runtime_id_from_normalized_source_path, tunnel_statuses,
+    start_tunnels_with_options, stop_tunnels as stop_tunnels_core, tag_is_valid,
+    tunnel_runtime_id_from_normalized_source_path, tunnel_statuses,
     update_tunnel_and_override_name_in_config_files, validate_config,
 };
 use inquire::{Confirm, InquireError, MultiSelect, Select, Text};
@@ -2234,8 +2234,10 @@ fn recover_command(
     let tunnels_by_runtime_id = tunnel_index_by_runtime_id(config);
     let mut failed = false;
 
+    let mut pending = Vec::new();
     for runtime_id in recovery_runtime_ids {
         let Some(status) = statuses_by_runtime_id.get(runtime_id.as_str()).copied() else {
+            restart_pending_tunnels(&mut pending, state_path);
             failed = true;
             eprintln!(
                 "{}",
@@ -2248,11 +2250,13 @@ fn recover_command(
         };
 
         if status.process_state == ProcessState::Running {
+            failed |= restart_pending_tunnels(&mut pending, state_path);
             print_already_running_tunnel(&status.state.name, status.state.pid);
             continue;
         }
 
         let Some(tunnel) = tunnels_by_runtime_id.get(runtime_id.as_str()).copied() else {
+            restart_pending_tunnels(&mut pending, state_path);
             failed = true;
             eprintln!(
                 "{}",
@@ -2267,15 +2271,10 @@ fn recover_command(
             continue;
         };
 
-        match start_tunnel_with_options(tunnel, state_path, StartTunnelOptions { detach: true }) {
-            Ok(started) => print_started_tunnel(&started),
-            Err(error) => {
-                failed = true;
-                eprintln!("{}", red(&error.to_string(), OutputStream::Stderr));
-            }
-        }
+        failed |= queue_recovery(&mut pending, tunnel, state_path);
     }
 
+    failed |= restart_pending_tunnels(&mut pending, state_path);
     Ok(exit_code_from_failure(failed))
 }
 
@@ -3736,8 +3735,10 @@ fn recover_watch_stale_tunnels(
     }
 
     let tunnels_by_runtime_id = tunnel_index_by_runtime_id(config);
+    let mut pending = Vec::new();
     for runtime_id in runtime_ids {
         let Some(tunnel) = tunnels_by_runtime_id.get(runtime_id.as_str()).copied() else {
+            restart_pending_tunnels(&mut pending, state_path);
             eprintln!(
                 "{}",
                 red(
@@ -3748,15 +3749,61 @@ fn recover_watch_stale_tunnels(
             continue;
         };
 
-        match start_tunnel_with_options(tunnel, state_path, StartTunnelOptions { detach: true }) {
+        queue_recovery(&mut pending, tunnel, state_path);
+    }
+
+    restart_pending_tunnels(&mut pending, state_path);
+    Ok(())
+}
+
+/// 同じトンネルの重複指定は先の復旧結果を保存してから処理する。
+fn queue_recovery(
+    pending: &mut Vec<ResolvedTunnelConfig>,
+    tunnel: &ResolvedTunnelConfig,
+    state_path: &Path,
+) -> bool {
+    let mut failed = false;
+    if pending.contains(tunnel) || pending.len() == DEFAULT_START_PARALLELISM {
+        failed = restart_pending_tunnels(pending, state_path);
+    }
+
+    pending.push(tunnel.clone());
+    failed
+}
+
+/// 復旧結果を入力順に表示し、失敗が1件でもあれば true を返す。
+fn restart_pending_tunnels(pending: &mut Vec<ResolvedTunnelConfig>, state_path: &Path) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+
+    let results = start_tunnels_with_options(
+        pending,
+        state_path,
+        DEFAULT_START_PARALLELISM,
+        StartTunnelOptions { detach: true },
+    );
+    pending.clear();
+    let results = match results {
+        Ok(results) => results,
+        Err(error) => {
+            eprintln!("{}", red(&error.to_string(), OutputStream::Stderr));
+            return true;
+        }
+    };
+
+    let mut failed = false;
+    for result in results {
+        match result {
             Ok(started) => print_started_tunnel(&started),
             Err(error) => {
+                failed = true;
                 eprintln!("{}", red(&error.to_string(), OutputStream::Stderr));
             }
         }
     }
 
-    Ok(())
+    failed
 }
 
 /// 未知の name を表示する

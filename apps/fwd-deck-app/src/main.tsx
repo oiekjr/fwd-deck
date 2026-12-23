@@ -112,6 +112,7 @@ type CliIntegrationStatus =
 
 type AppCommand =
   | "load_dashboard"
+  | "poll_dashboard"
   | "switch_workspace"
   | "start_tunnels"
   | "stop_tunnels"
@@ -1206,9 +1207,18 @@ function App(): ReactElement {
     }
 
     autoRefreshInFlightRef.current = true;
-    void refreshDashboard(paths, { persistPaths: false, silent: true }).finally(() => {
-      autoRefreshInFlightRef.current = false;
-    });
+    void invokeCommand<DashboardState | null>("poll_dashboard", {})
+      .then((loaded) => {
+        if (loaded !== null) {
+          applyLoadedDashboard(loaded);
+        } else if (dashboard !== null) {
+          updateRuntimeNowForDashboard(dashboard);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        autoRefreshInFlightRef.current = false;
+      });
   });
 
   useEffect(() => {
@@ -1216,14 +1226,21 @@ function App(): ReactElement {
       return;
     }
 
-    function refreshWhenVisible(): void {
+    let intervalId: number | undefined;
+
+    function syncRefreshTimer(): void {
+      window.clearInterval(intervalId);
       if (document.visibilityState === "visible") {
-        runAutoRefresh();
+        intervalId = window.setInterval(runAutoRefresh, autoRefreshIntervalMilliseconds);
       }
     }
 
-    const intervalId = window.setInterval(runAutoRefresh, autoRefreshIntervalMilliseconds);
+    function refreshWhenVisible(): void {
+      syncRefreshTimer();
+      runAutoRefresh();
+    }
 
+    syncRefreshTimer();
     window.addEventListener("focus", runAutoRefresh);
     document.addEventListener("visibilitychange", refreshWhenVisible);
 
@@ -1751,7 +1768,6 @@ function App(): ReactElement {
     setSettingsDraft((current) =>
       current === null ? current : { ...current, ...result.dashboard.paths },
     );
-    await refreshTrayMenuFromUi();
     showOperationToast({
       kind: "success",
       summary: workspaceSwitchSuccessSummary(successSummary, result.stoppedCount),
@@ -1781,6 +1797,9 @@ function App(): ReactElement {
 
       applyLoadedDashboard(result.dashboard);
       setMessage(null);
+      if (!shouldSwitchWorkspace) {
+        await refreshTrayMenuFromUi();
+      }
 
       return result;
     } catch (error) {
@@ -1998,8 +2017,6 @@ function App(): ReactElement {
 
     const result = await applyPathSelectionToDashboard(settingsDraft);
     if (result !== null) {
-      await refreshTrayMenuFromUi();
-
       closeSettings();
       if (result.stoppedCount > 0) {
         showOperationToast({

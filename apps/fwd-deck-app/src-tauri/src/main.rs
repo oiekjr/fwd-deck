@@ -24,12 +24,12 @@ use fwd_deck_core::{
     default_global_config_path, default_local_config_path, default_state_file_path,
     format_path_for_display, load_effective_config, normalize_runtime_source_path,
     parse_ssh_command, remove_tunnel_and_override_from_config_files,
-    remove_tunnel_override_from_config_file, runtime_id_for_resolved_tunnel, start_tunnel,
-    start_tunnels_with_progress, stop_tunnels_with_progress as stop_tunnels_with_progress_core,
-    tag_is_valid, tunnel_runtime_id, tunnel_runtime_id_from_normalized_source_path,
-    tunnel_statuses, tunnel_statuses_for_state_files,
-    update_tunnel_and_override_name_in_config_files, upsert_tunnel_override_in_config_file,
-    validate_config,
+    remove_tunnel_override_from_config_file, runtime_id_for_resolved_tunnel,
+    start_tunnels as start_tunnels_core, start_tunnels_with_progress,
+    stop_tunnels_with_progress as stop_tunnels_with_progress_core, tag_is_valid, tunnel_runtime_id,
+    tunnel_runtime_id_from_normalized_source_path, tunnel_statuses,
+    tunnel_statuses_for_state_files, update_tunnel_and_override_name_in_config_files,
+    upsert_tunnel_override_in_config_file, validate_config,
 };
 #[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
@@ -144,6 +144,7 @@ fn main() -> ExitCode {
         .manage(commands)
         .manage(AutoRecoverState::default())
         .manage(DashboardConfigCacheState::default())
+        .manage(DashboardPollState::default())
         .manage(TrayState::default())
         .menu(build_app_menu)
         .on_menu_event(handle_app_menu_event)
@@ -173,12 +174,22 @@ fn main() -> ExitCode {
 fn handle_app_invoke(invoke: tauri::ipc::Invoke) -> bool {
     let app = invoke.message.webview().app_handle().clone();
     let resolver = invoke.resolver.clone();
-    let result = run_app_command(app, move |_| {
+    let result = run_app_command(app, move |app| {
         let resolver = invoke.resolver.clone();
         let command = invoke.message.command().to_owned();
+        // 手動操作や再読み込みの後は画面側が保持する表示と再同期する。
+        if command != "poll_dashboard" {
+            app.state::<DashboardPollState>()
+                .0
+                .lock()
+                .expect("dashboard poll state should not be poisoned")
+                .take();
+        }
+
         // command を async にすると、ハンドラーの復帰時点で次の要求が実行される
         let handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
             load_dashboard,
+            poll_dashboard,
             switch_workspace,
             start_tunnels,
             stop_tunnels,
@@ -434,6 +445,7 @@ struct TrayState {
     bulk_items: Mutex<HashMap<String, TrayBulkMenuItemHandle>>,
     favorite_submenu: Mutex<Option<Submenu<tauri::Wry>>>,
     favorite_refresh_sequence: AtomicU64,
+    menu_revision: AtomicU64,
 }
 
 impl TrayState {
@@ -1123,6 +1135,10 @@ fn initialize_tray(app: &tauri::AppHandle) -> Result<(), AppError> {
 /// トレイメニューの選択を実行する
 fn handle_tray_menu_event(app: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
     let menu_id = event.id().as_ref();
+    // OS がチェック状態を切り替えるため、操作に失敗した場合も次の監視で照合する。
+    app.state::<TrayState>()
+        .menu_revision
+        .fetch_add(1, Ordering::Relaxed);
 
     match menu_id {
         TRAY_MENU_SHOW => handle_tray_result(app, show_main_window(app)),
@@ -1903,6 +1919,7 @@ fn rebuild_tray_menu(app: &tauri::AppHandle) -> Result<(), AppError> {
     let tray_state = app.state::<TrayState>();
     tray_state.set_actions(actions);
     tray_state.set_item_handles(item_handles);
+    tray_state.menu_revision.fetch_add(1, Ordering::Relaxed);
 
     if let Some(icon) = tray_state.icon() {
         icon.set_menu(Some(menu))?;
@@ -3739,7 +3756,11 @@ enum DashboardConfigFileState {
     Missing,
     Present {
         len: u64,
-        modified: Option<SystemTime>,
+        modified: SystemTime,
+        #[cfg(unix)]
+        inode: u64,
+        #[cfg(unix)]
+        changed: (i64, i64),
     },
     Unknown,
 }
@@ -4410,6 +4431,112 @@ enum AppError {
     Runtime(#[from] TunnelRuntimeError),
 }
 
+/// 定期更新で前回と同じ表示を利用できる条件を保持する。
+/// ファイルが同じでもプロセスは終了し得るため、待ち受けは毎回確認する。
+#[derive(Debug)]
+struct MonitorSnapshot {
+    files: Vec<DashboardConfigFileSnapshot>,
+    listeners: Vec<(u32, u16)>,
+}
+
+impl MonitorSnapshot {
+    fn capture(preferences: DashboardConfigFileSnapshot, paths: &RuntimePaths) -> Self {
+        let mut files = dashboard_config_file_snapshots(&paths.config_paths);
+        files.push(preferences);
+        files.push(dashboard_config_file_snapshot(&paths.global_state_path));
+        if let Some(path) = &paths.workspace_state_path {
+            files.push(dashboard_config_file_snapshot(path));
+        }
+
+        Self {
+            files,
+            listeners: Vec::new(),
+        }
+    }
+
+    /// stale の再確認や復旧処理を省略しない。
+    fn with_statuses(mut self, statuses: &[ScopedRuntimeStatus]) -> Option<Self> {
+        for scoped in statuses {
+            if scoped.status.process_state != ProcessState::Running {
+                return None;
+            }
+
+            let state = &scoped.status.state;
+            self.listeners.push((state.pid, state.local_port));
+        }
+
+        Some(self)
+    }
+
+    fn unchanged(&self) -> bool {
+        for file in &self.files {
+            if matches!(file.state, DashboardConfigFileState::Unknown)
+                || dashboard_config_file_state(&file.path) != file.state
+            {
+                return false;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            self.listeners
+                .iter()
+                .all(|&(pid, port)| fwd_deck_core::tunnel::macos_has_listener(pid, port))
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.listeners.is_empty()
+        }
+    }
+}
+
+/// 設定の読み取り中に変更があれば次の監視周期で再取得できるよう、先に更新情報を保存する。
+fn monitor_paths(app: &tauri::AppHandle) -> Result<(RuntimePaths, MonitorSnapshot), AppError> {
+    let preferences = dashboard_config_file_snapshot(&preferences_path_from_app_config_dir(
+        &app_config_dir(app)?,
+    ));
+    let paths = resolve_runtime_paths(app, None)?;
+    let snapshot = MonitorSnapshot::capture(preferences, &paths);
+    Ok((paths, snapshot))
+}
+
+/// 画面の定期更新でのみ前回の表示を再利用する。
+#[derive(Default)]
+struct DashboardPollState(Mutex<Option<MonitorSnapshot>>);
+
+#[tauri::command]
+fn poll_dashboard(app: tauri::AppHandle) -> Result<Option<DashboardState>, String> {
+    command_result(poll_dashboard_inner(&app))
+}
+
+fn poll_dashboard_inner(app: &tauri::AppHandle) -> Result<Option<DashboardState>, AppError> {
+    let state = app.state::<DashboardPollState>();
+    {
+        let mut previous = state
+            .0
+            .lock()
+            .expect("dashboard poll state should not be poisoned");
+        if previous.as_ref().is_some_and(MonitorSnapshot::unchanged) {
+            return Ok(None);
+        }
+
+        *previous = None;
+    }
+
+    let (paths, snapshot) = monitor_paths(app)?;
+    bootstrap_initial_global_config_for_app(app, &paths)?;
+    let (config, statuses) = load_dashboard_inputs(app, &paths)?;
+    let next = snapshot.with_statuses(&statuses);
+    let dashboard = build_dashboard_state(paths, &config.config, statuses, &config.validation);
+
+    *state
+        .0
+        .lock()
+        .expect("dashboard poll state should not be poisoned") = next;
+    Ok(Some(dashboard))
+}
+
 /// ダッシュボード表示に必要な情報を取得する
 #[tauri::command]
 fn load_dashboard(
@@ -4444,9 +4571,7 @@ fn start_tunnels(
     let result = with_operation_lock(&operation_lock, || {
         start_tunnels_with_dashboard_inner(&app, paths, targets, &operation_id)
     });
-    let _ = refresh_tray_menu_in_place_or_rebuild(&app);
-
-    command_result(result)
+    finish_tunnel_operation(&app, result)
 }
 
 /// 指定トンネルを停止する
@@ -4461,9 +4586,7 @@ fn stop_tunnels(
     let result = with_operation_lock(&operation_lock, || {
         stop_tunnels_with_dashboard_inner(&app, paths, targets, &operation_id)
     });
-    let _ = refresh_tray_menu_in_place_or_rebuild(&app);
-
-    command_result(result)
+    finish_tunnel_operation(&app, result)
 }
 
 /// 設定ファイルへトンネルを追加する
@@ -4678,24 +4801,29 @@ fn load_dashboard_from_runtime_paths(
     app: &tauri::AppHandle,
     runtime_paths: RuntimePaths,
 ) -> Result<DashboardState, AppError> {
+    let (config, statuses) = load_dashboard_inputs(app, &runtime_paths)?;
+    Ok(build_dashboard_state(
+        runtime_paths,
+        &config.config,
+        statuses,
+        &config.validation,
+    ))
+}
+
+fn load_dashboard_inputs(
+    app: &tauri::AppHandle,
+    paths: &RuntimePaths,
+) -> Result<(ConfigWithValidation, Vec<ScopedRuntimeStatus>), AppError> {
     let (config_with_validation, statuses) = thread::scope(|scope| {
-        let statuses_handle = scope.spawn(|| load_scoped_runtime_statuses(&runtime_paths));
-        let config_with_validation = load_config_with_validation(app, &runtime_paths);
+        let statuses_handle = scope.spawn(|| load_scoped_runtime_statuses(paths));
+        let config_with_validation = load_config_with_validation(app, paths);
         let statuses = statuses_handle
             .join()
             .expect("runtime status worker should not panic");
 
         (config_with_validation, statuses)
     });
-    let config_with_validation = config_with_validation?;
-    let statuses = statuses?;
-
-    Ok(build_dashboard_state(
-        runtime_paths,
-        config_with_validation.config.as_ref(),
-        statuses,
-        config_with_validation.validation.as_ref(),
-    ))
+    Ok((config_with_validation?, statuses?))
 }
 
 /// 設定読込結果と検証結果をキャッシュから取得または再生成する
@@ -4758,20 +4886,35 @@ fn dashboard_config_file_snapshots(config_paths: &ConfigPaths) -> Vec<DashboardC
 
 /// 設定ファイル 1 件の現在状態を取得する
 fn dashboard_config_file_snapshot(path: &Path) -> DashboardConfigFileSnapshot {
-    let state = match fs::metadata(path) {
-        Ok(metadata) => DashboardConfigFileState::Present {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        },
+    DashboardConfigFileSnapshot {
+        path: path.to_path_buf(),
+        state: dashboard_config_file_state(path),
+    }
+}
+
+fn dashboard_config_file_state(path: &Path) -> DashboardConfigFileState {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            let Ok(modified) = metadata.modified() else {
+                return DashboardConfigFileState::Unknown;
+            };
+
+            DashboardConfigFileState::Present {
+                len: metadata.len(),
+                modified,
+                #[cfg(unix)]
+                inode: metadata.ino(),
+                #[cfg(unix)]
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             DashboardConfigFileState::Missing
         }
         Err(_) => DashboardConfigFileState::Unknown,
-    };
-
-    DashboardConfigFileSnapshot {
-        path: path.to_path_buf(),
-        state,
     }
 }
 
@@ -4782,20 +4925,53 @@ fn clear_dashboard_config_cache(app: &tauri::AppHandle) {
     }
 }
 
-/// 読み込み済み設定と最新 runtime 状態からダッシュボード状態を組み立てる
-fn load_dashboard_from_runtime_paths_and_config(
-    runtime_paths: RuntimePaths,
-    config: Arc<EffectiveConfig>,
-) -> Result<DashboardState, AppError> {
-    let validation = validate_config(&config);
-    let statuses = load_scoped_runtime_statuses(&runtime_paths)?;
+/// 操作直後の検査結果からダッシュボードとトレイの両方を生成する。
+fn operation_views(
+    paths: RuntimePaths,
+    config: ConfigWithValidation,
+    report: OperationReport,
+) -> (OperationCommandResult, Option<TrayMenuModel>) {
+    let Ok(statuses) = load_scoped_runtime_statuses(&paths) else {
+        return (
+            OperationCommandResult {
+                report,
+                dashboard: None,
+            },
+            None,
+        );
+    };
 
-    Ok(build_dashboard_state(
-        runtime_paths,
-        &config,
-        statuses,
-        &validation,
-    ))
+    let tray = build_tray_menu_model(&paths, &config, &statuses);
+    let dashboard = build_dashboard_state(paths, &config.config, statuses, &config.validation);
+    (
+        OperationCommandResult {
+            report,
+            dashboard: Some(dashboard),
+        },
+        Some(tray),
+    )
+}
+
+/// 操作ロックの解放後にネイティブメニューを反映する。
+fn finish_tunnel_operation(
+    app: &tauri::AppHandle,
+    result: Result<(OperationCommandResult, Option<TrayMenuModel>), AppError>,
+) -> Result<OperationCommandResult, String> {
+    match result {
+        Ok((response, Some(model))) => {
+            if matches!(
+                refresh_tray_menu_in_place_from_model(app, &model),
+                Ok(TrayInPlaceMenuUpdate::RebuildRequired)
+            ) {
+                let _ = rebuild_tray_menu(app);
+            }
+            Ok(response)
+        }
+        other => {
+            let _ = refresh_tray_menu_in_place_or_rebuild(app);
+            command_result(other.map(|(response, _)| response))
+        }
+    }
 }
 
 /// ワークスペース切り替え処理を実行する
@@ -4838,13 +5014,11 @@ fn start_tunnels_with_dashboard_inner(
     paths: Option<WorkspaceSelection>,
     targets: Vec<OperationTargetInput>,
     operation_id: &str,
-) -> Result<OperationCommandResult, AppError> {
+) -> Result<(OperationCommandResult, Option<TrayMenuModel>), AppError> {
     let (runtime_paths, config) = load_tunnel_operation_context(app, paths)?;
     let report =
         run_start_tunnels_for_config(app, &runtime_paths, &config, targets, operation_id, None)?;
-    let dashboard = load_dashboard_from_runtime_paths_and_config(runtime_paths, config).ok();
-
-    Ok(OperationCommandResult { report, dashboard })
+    Ok(operation_views(runtime_paths, config, report))
 }
 
 /// トンネル停止処理を実行する
@@ -4856,7 +5030,7 @@ fn stop_tunnels_inner(
 ) -> Result<OperationReport, AppError> {
     let (runtime_paths, config) = load_tunnel_operation_context(app, paths)?;
 
-    run_stop_tunnels_for_config(app, &runtime_paths, &config, targets, operation_id)
+    run_stop_tunnels_for_config(app, &runtime_paths, &config.config, targets, operation_id)
 }
 
 /// トンネル停止結果と更新後ダッシュボード状態を取得する
@@ -4865,21 +5039,20 @@ fn stop_tunnels_with_dashboard_inner(
     paths: Option<WorkspaceSelection>,
     targets: Vec<OperationTargetInput>,
     operation_id: &str,
-) -> Result<OperationCommandResult, AppError> {
+) -> Result<(OperationCommandResult, Option<TrayMenuModel>), AppError> {
     let (runtime_paths, config) = load_tunnel_operation_context(app, paths)?;
-    let report = run_stop_tunnels_for_config(app, &runtime_paths, &config, targets, operation_id)?;
-    let dashboard = load_dashboard_from_runtime_paths_and_config(runtime_paths, config).ok();
-
-    Ok(OperationCommandResult { report, dashboard })
+    let report =
+        run_stop_tunnels_for_config(app, &runtime_paths, &config.config, targets, operation_id)?;
+    Ok(operation_views(runtime_paths, config, report))
 }
 
 /// トンネル操作に必要なパスと設定を読み込む
 fn load_tunnel_operation_context(
     app: &tauri::AppHandle,
     paths: Option<WorkspaceSelection>,
-) -> Result<(RuntimePaths, Arc<EffectiveConfig>), AppError> {
+) -> Result<(RuntimePaths, ConfigWithValidation), AppError> {
     let runtime_paths = resolve_runtime_paths(app, paths)?;
-    let config = load_config_with_validation(app, &runtime_paths)?.config;
+    let config = load_config_with_validation(app, &runtime_paths)?;
 
     Ok((runtime_paths, config))
 }
@@ -4888,13 +5061,13 @@ fn load_tunnel_operation_context(
 fn run_start_tunnels_for_config(
     app: &tauri::AppHandle,
     runtime_paths: &RuntimePaths,
-    config: &EffectiveConfig,
+    config: &ConfigWithValidation,
     targets: Vec<OperationTargetInput>,
     operation_id: &str,
     validation_source_kind: Option<ConfigSourceKind>,
 ) -> Result<OperationReport, AppError> {
-    ensure_valid_config_for_source(config, validation_source_kind)?;
-    let lookup = ConfiguredTunnelLookup::new(config);
+    ensure_valid_report_for_source(&config.validation, validation_source_kind)?;
+    let lookup = ConfiguredTunnelLookup::new(&config.config);
     let mut progress = OperationProgressEmitter::new(app, operation_id, targets.len());
     let report = run_start_tunnel_operations(runtime_paths, &lookup, &targets, &mut progress)?;
     let reset_runtime_ids = auto_recover_runtime_ids_for_operation_targets(&lookup, &targets);
@@ -6695,15 +6868,6 @@ fn timeout_view(timeouts: ResolvedTimeoutConfig) -> TimeoutView {
     }
 }
 
-/// 設定が指定スコープで開始可能な状態であることを検証する
-fn ensure_valid_config_for_source(
-    config: &EffectiveConfig,
-    source_kind: Option<ConfigSourceKind>,
-) -> Result<(), AppError> {
-    let report = validate_config(config);
-    ensure_valid_report_for_source(&report, source_kind)
-}
-
 /// 検証結果が指定スコープで開始可能な状態かを判定する
 fn ensure_valid_report_for_source(
     report: &ValidationReport,
@@ -7351,15 +7515,31 @@ fn start_auto_recover_worker(app: tauri::AppHandle) {
     thread::spawn(move || {
         let interval = Duration::from_secs(AUTO_RECOVER_INTERVAL_SECONDS);
 
+        let mut previous = None;
         loop {
             thread::sleep(interval);
-            run_auto_recover_worker_cycle(&app);
+            run_auto_recover_worker_cycle(&app, &mut previous);
         }
     });
 }
 
 /// 自動復旧 worker の監視周期 1 回分を実行する
-fn run_auto_recover_worker_cycle(app: &tauri::AppHandle) {
+fn run_auto_recover_worker_cycle(
+    app: &tauri::AppHandle,
+    previous: &mut Option<(u64, MonitorSnapshot)>,
+) {
+    let revision = app
+        .state::<TrayState>()
+        .menu_revision
+        .load(Ordering::Relaxed);
+    if previous
+        .as_ref()
+        .is_some_and(|(last, snapshot)| *last == revision && snapshot.unchanged())
+    {
+        return;
+    }
+
+    *previous = None;
     let operation_lock = app.state::<OperationLockState>();
     let auto_recover_state = app.state::<AutoRecoverState>();
     let commands = app.state::<BackgroundCommandState>();
@@ -7373,16 +7553,23 @@ fn run_auto_recover_worker_cycle(app: &tauri::AppHandle) {
         auto_recover_current_stale_tunnels(app, &mut worker_state, now)
     });
 
-    let (result, tray_model) = match result {
-        Ok(Some((report, tray_model))) => (Ok(report), tray_model),
+    let (result, tray_model, snapshot) = match result.map(Option::flatten) {
+        Ok(Some(cycle)) => (Ok(cycle.report), cycle.tray_model, cycle.snapshot),
         Ok(None) => return,
-        Err(error) => (Err(error), None),
+        Err(error) => (Err(error), None, None),
     };
 
-    let _ = match tray_model {
+    let update = match tray_model {
         Some(model) => refresh_tray_menu_in_place_from_model(app, &model),
         None => refresh_tray_menu_in_place(app),
     };
+    match update {
+        Ok(TrayInPlaceMenuUpdate::Apply) => *previous = snapshot.map(|value| (revision, value)),
+        Ok(TrayInPlaceMenuUpdate::RebuildRequired) => {
+            let _ = rebuild_tray_menu(app);
+        }
+        Err(_) => {}
+    }
 
     let mut worker_state = auto_recover_state
         .0
@@ -7416,34 +7603,68 @@ where
     })
 }
 
-/// 現在の表示対象に含まれる watched stale トンネルを自動復旧する
+struct MonitorCycle {
+    report: AutoRecoverReport,
+    tray_model: Option<TrayMenuModel>,
+    snapshot: Option<MonitorSnapshot>,
+}
+
+/// 自動復旧を行わない周期の読み込み失敗は復旧エラーとして通知せず、次の周期で再取得する。
 fn auto_recover_current_stale_tunnels(
     app: &tauri::AppHandle,
     worker_state: &mut AutoRecoverWorkerState,
     now: u64,
-) -> Result<(AutoRecoverReport, Option<TrayMenuModel>), AppError> {
-    let runtime_paths = resolve_runtime_paths(app, None)?;
-    if auto_recover_scan_can_be_skipped(&runtime_paths, worker_state) {
-        return Ok((AutoRecoverReport::default(), None));
+) -> Result<Option<MonitorCycle>, AppError> {
+    let (paths, observed) = monitor_paths(app)?;
+    let config = load_config_with_validation(app, &paths);
+    monitor_tunnels(&paths, observed, config, worker_state, now)
+}
+
+fn monitor_tunnels(
+    paths: &RuntimePaths,
+    observed: MonitorSnapshot,
+    config: Result<ConfigWithValidation, AppError>,
+    worker_state: &mut AutoRecoverWorkerState,
+    now: u64,
+) -> Result<Option<MonitorCycle>, AppError> {
+    let tray_only = auto_recover_scan_can_be_skipped(paths, worker_state);
+    let config = match config {
+        Err(_) if tray_only => return Ok(None),
+        result => result?,
+    };
+    let tray_only = tray_only || !config.config.has_sources();
+    if !tray_only {
+        ensure_valid_report_for_source(&config.validation, None)?;
     }
 
-    let config_with_validation = load_config_with_validation(app, &runtime_paths)?;
-    if !config_with_validation.config.has_sources() {
-        return Ok((AutoRecoverReport::default(), None));
-    }
+    let statuses = match load_scoped_runtime_statuses(paths) {
+        Err(_) if tray_only => return Ok(None),
+        result => result?,
+    };
+    let (report, tray_model) = if tray_only {
+        let model = build_tray_menu_model(paths, &config, &statuses);
+        (AutoRecoverReport::default(), Some(model))
+    } else {
+        auto_recover_from_loaded_statuses(
+            paths,
+            &config,
+            &statuses,
+            worker_state,
+            now,
+            start_auto_recover_targets,
+        )?
+    };
 
-    ensure_valid_report_for_source(&config_with_validation.validation, None)?;
-
-    let statuses = load_scoped_runtime_statuses(&runtime_paths)?;
-
-    auto_recover_from_loaded_statuses(
-        &runtime_paths,
-        &config_with_validation,
-        &statuses,
-        worker_state,
-        now,
-        start_auto_recover_targets,
-    )
+    let snapshot = if tray_model.is_some() && worker_state.pending_confirmations.is_empty() {
+        observed.with_statuses(&statuses)
+    } else {
+        None
+    };
+    Ok(Some(MonitorCycle {
+        report,
+        tray_model,
+        snapshot,
+    }))
 }
 
 /// 復旧操作が不要な周期では検査済み状態をトレイ表示にも再利用する
@@ -7654,22 +7875,36 @@ fn start_auto_recover_targets(
 ) -> AutoRecoverReport {
     let mut report = AutoRecoverReport::default();
 
-    for target in targets {
-        match start_tunnel(&target.tunnel, &target.state_path) {
-            Ok(_) | Err(TunnelRuntimeError::AlreadyRunning { .. }) => {
-                mark_auto_recover_confirmation_pending(worker_state, target, now);
-            }
-            Err(error) => {
-                let backoff_seconds =
-                    schedule_auto_recover_backoff(worker_state, &target.runtime_id, now);
-                report.failed.push(AutoRecoverOperationFailure {
-                    id: target.display_id(),
-                    runtime_id: target.runtime_id.clone(),
-                    message: auto_recover_confirmation_failure_message(
-                        &AppError::Runtime(error).to_string(),
-                        backoff_seconds,
-                    ),
-                });
+    for group in targets.chunk_by(|a, b| a.state_path == b.state_path) {
+        for batch in group.chunks(START_TUNNELS_PARALLELISM) {
+            let tunnels = batch
+                .iter()
+                .map(|target| target.tunnel.clone())
+                .collect::<Vec<_>>();
+            let results =
+                start_tunnels_core(&tunnels, &batch[0].state_path, START_TUNNELS_PARALLELISM);
+            for (index, target) in batch.iter().enumerate() {
+                let result = match &results {
+                    Ok(results) => results[index].as_ref(),
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(_) | Err(TunnelRuntimeError::AlreadyRunning { .. }) => {
+                        mark_auto_recover_confirmation_pending(worker_state, target, now);
+                    }
+                    Err(error) => {
+                        let backoff_seconds =
+                            schedule_auto_recover_backoff(worker_state, &target.runtime_id, now);
+                        report.failed.push(AutoRecoverOperationFailure {
+                            id: target.display_id(),
+                            runtime_id: target.runtime_id.clone(),
+                            message: auto_recover_confirmation_failure_message(
+                                &error.to_string(),
+                                backoff_seconds,
+                            ),
+                        });
+                    }
+                }
             }
         }
     }
@@ -8604,6 +8839,134 @@ mod tests {
         let persisted = read_preferences_file(&path).expect("read persisted preferences");
 
         assert_eq!(persisted, next);
+    }
+
+    #[test]
+    fn tray_only_read_error_is_not_reported_as_a_recovery_failure() {
+        let (mut paths, _, _) = auto_recover_snapshot_for_test(ProcessState::Running);
+        let mut worker = AutoRecoverWorkerState::default();
+        let run = |paths: &RuntimePaths, worker: &mut AutoRecoverWorkerState| {
+            let snapshot = MonitorSnapshot {
+                files: vec![],
+                listeners: vec![],
+            };
+            let error = AppError::InvalidConfig("invalid config".to_owned());
+            monitor_tunnels(paths, snapshot, Err(error), worker, 100)
+        };
+
+        assert!(run(&paths, &mut worker).is_err());
+        paths.preferences.auto_recover_tunnel_runtime_ids.clear();
+        assert!(run(&paths, &mut worker).unwrap().is_none());
+    }
+
+    #[test]
+    fn idle_monitor_detects_preferences_config_and_state_file_changes() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let preferences = root.join("preferences.toml");
+        let mut paths = runtime_paths_for_state_paths(
+            Some(root.join("fwd-deck.toml")),
+            root.join("global-state.toml"),
+            Some(root.join("workspace-state.toml")),
+        );
+        paths.config_paths.global = Some(root.join("global.toml"));
+
+        for path in [
+            &preferences,
+            paths.config_paths.global.as_ref().unwrap(),
+            &paths.config_paths.local,
+            &paths.config_paths.local_override,
+            &paths.global_state_path,
+            paths.workspace_state_path.as_ref().unwrap(),
+        ] {
+            let capture =
+                || MonitorSnapshot::capture(dashboard_config_file_snapshot(&preferences), &paths);
+            let missing = capture();
+            assert!(missing.unchanged());
+
+            fs::write(path, "tunnels = []").unwrap();
+            assert!(!missing.unchanged());
+            let present = capture();
+            assert!(present.unchanged());
+
+            fs::write(path, "tunnels = [ ]").unwrap();
+            assert!(!present.unchanged());
+            let updated = capture();
+
+            fs::remove_file(path).unwrap();
+            assert!(!updated.unchanged());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn monitor_rechecks_listener_even_when_state_file_does_not_change() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, _, mut statuses) = auto_recover_snapshot_for_test(ProcessState::Running);
+        statuses[0].status.state.pid = std::process::id();
+        statuses[0].status.state.local_port = listener.local_addr().unwrap().port();
+        let snapshot = MonitorSnapshot {
+            files: vec![],
+            listeners: vec![],
+        }
+        .with_statuses(&statuses)
+        .unwrap();
+
+        assert!(snapshot.unchanged());
+        drop(listener);
+        assert!(!snapshot.unchanged());
+    }
+
+    #[test]
+    fn monitor_does_not_cache_stale_tunnels_or_unreadable_files() {
+        let (_, _, statuses) = auto_recover_snapshot_for_test(ProcessState::Stale);
+        let snapshot = MonitorSnapshot {
+            files: vec![DashboardConfigFileSnapshot {
+                path: PathBuf::from("unreadable"),
+                state: DashboardConfigFileState::Unknown,
+            }],
+            listeners: vec![],
+        };
+
+        assert!(!snapshot.unchanged());
+        assert!(snapshot.with_statuses(&statuses).is_none());
+    }
+
+    #[test]
+    fn auto_recovery_isolates_state_files_and_preserves_individual_results() {
+        let dir = TempDir::new().unwrap();
+        let mut active = auto_recover_target_for_test("active");
+        let mut busy = auto_recover_target_for_test("busy");
+        let mut invalid = auto_recover_target_for_test("invalid");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        active.tunnel.tunnel.local_port = port;
+        busy.tunnel.tunnel.local_port = port;
+        active.state_path = dir.path().join("local.toml");
+        busy.state_path = active.state_path.clone();
+        invalid.state_path = dir.path().join("global.toml");
+        invalid.runtime_scope = RuntimeScope::Global;
+        let running = TunnelState::from_resolved_tunnel(&active.tunnel, std::process::id(), 1);
+        write_state_file(&active.state_path, &state_file(vec![running])).unwrap();
+        fs::write(&invalid.state_path, "[").unwrap();
+        let mut worker = AutoRecoverWorkerState::default();
+
+        let report = start_auto_recover_targets(
+            &[active.clone(), busy.clone(), invalid.clone()],
+            &mut worker,
+            100,
+        );
+
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(report.failed[0].runtime_id, busy.runtime_id);
+        assert_eq!(report.failed[1].runtime_id, invalid.runtime_id);
+        assert!(
+            worker
+                .pending_confirmations
+                .contains_key(&active.runtime_id)
+        );
+        assert!(worker.backoffs.contains_key(&busy.runtime_id));
+        assert!(worker.backoffs.contains_key(&invalid.runtime_id));
     }
 
     /// 設定ファイルの作成と更新がキャッシュキーへ反映されることを検証する
@@ -10358,9 +10721,10 @@ hide_tracked_runtime_bar = true
         local_invalid.tunnel.remote_host.clear();
         let config = EffectiveConfig::new(Vec::new(), vec![local_invalid, global]);
 
-        assert!(ensure_valid_config_for_source(&config, Some(ConfigSourceKind::Global)).is_ok());
-        assert!(ensure_valid_config_for_source(&config, Some(ConfigSourceKind::Local)).is_err());
-        assert!(ensure_valid_config_for_source(&config, None).is_err());
+        let report = validate_config(&config);
+        assert!(ensure_valid_report_for_source(&report, Some(ConfigSourceKind::Global)).is_ok());
+        assert!(ensure_valid_report_for_source(&report, Some(ConfigSourceKind::Local)).is_err());
+        assert!(ensure_valid_report_for_source(&report, None).is_err());
     }
 
     /// トレイのお気に入り項目が保存済み runtime ID だけを表示順どおりに抽出することを検証する

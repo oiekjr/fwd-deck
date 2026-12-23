@@ -292,10 +292,13 @@ where
         });
     }
 
-    let parallelism = parallelism.max(1);
-    for chunk in pending_jobs.chunks(parallelism) {
-        start_tunnel_job_chunk(chunk, options, &mut results, &mut on_result);
-    }
+    start_tunnel_jobs(
+        &pending_jobs,
+        parallelism.max(1),
+        options,
+        &mut results,
+        &mut on_result,
+    );
 
     let mut started_states = results
         .iter()
@@ -315,9 +318,10 @@ where
         .collect())
 }
 
-/// 1バッチのSSHプロセスを開始し、LISTEN状態をまとめて確認する
-fn start_tunnel_job_chunk<F>(
+/// 並列数の範囲で空いた枠から次の SSHプロセスを開始し、待ち受けを一括確認する。
+fn start_tunnel_jobs<F>(
     jobs: &[StartTunnelJob],
+    parallelism: usize,
     options: StartTunnelOptions,
     results: &mut [Option<Result<StartedTunnel, TunnelRuntimeError>>],
     on_result: &mut F,
@@ -325,32 +329,26 @@ fn start_tunnel_job_chunk<F>(
     F: FnMut(usize, &Result<StartedTunnel, TunnelRuntimeError>),
 {
     let mut completed = (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
-    let mut pending = Vec::with_capacity(jobs.len());
-
-    for (chunk_index, job) in jobs.iter().enumerate() {
-        match spawn_pending_tunnel_start(chunk_index, &job.resolved, options) {
-            Ok(start) => pending.push(start),
-            Err(error) => completed[chunk_index] = Some(Err(error)),
-        }
-    }
-
+    let mut pending = Vec::with_capacity(parallelism.min(jobs.len()));
+    let mut next_job = 0;
     let mut next_report_index = 0;
-    report_completed_start_results(
-        jobs,
-        &mut completed,
-        &mut next_report_index,
-        results,
-        on_result,
-    );
 
-    while !pending.is_empty() {
+    while next_job < jobs.len() || !pending.is_empty() {
+        while pending.len() < parallelism && next_job < jobs.len() {
+            match spawn_pending_tunnel_start(next_job, &jobs[next_job].resolved, options) {
+                Ok(start) => pending.push(start),
+                Err(error) => completed[next_job] = Some(Err(error)),
+            }
+            next_job += 1;
+        }
+
         pending.retain_mut(|start| {
-            let resolved = &jobs[start.chunk_index].resolved;
+            let resolved = &jobs[start.job_index].resolved;
             let Some(error) = inspect_ssh_startup_exit(&mut start.child, resolved) else {
                 return true;
             };
 
-            completed[start.chunk_index] = Some(Err(error));
+            completed[start.job_index] = Some(Err(error));
             false
         });
         report_completed_start_results(
@@ -362,14 +360,14 @@ fn start_tunnel_job_chunk<F>(
         );
 
         if pending.is_empty() {
-            break;
+            continue;
         }
 
         let local_port_processes = probe_startup_listeners(
             pending.iter().map(|start| {
                 (
                     start.child.id(),
-                    jobs[start.chunk_index].resolved.tunnel.local_port,
+                    jobs[start.job_index].resolved.tunnel.local_port,
                 )
             }),
             find_local_port_processes_by_ports_for_pids,
@@ -377,7 +375,7 @@ fn start_tunnel_job_chunk<F>(
         let now = Instant::now();
 
         pending.retain(|start| {
-            let resolved = &jobs[start.chunk_index].resolved;
+            let resolved = &jobs[start.job_index].resolved;
             let local_port = resolved.tunnel.local_port;
             let is_listening = local_port_processes
                 .get(&local_port)
@@ -387,7 +385,7 @@ fn start_tunnel_job_chunk<F>(
                 return true;
             }
 
-            completed[start.chunk_index] =
+            completed[start.job_index] =
                 Some(Ok(started_tunnel_from_child(resolved, start.child.id())));
             false
         });
@@ -398,6 +396,10 @@ fn start_tunnel_job_chunk<F>(
             results,
             on_result,
         );
+
+        if next_job < jobs.len() && pending.len() < parallelism {
+            continue;
+        }
 
         if let Some(next_deadline) = pending.iter().map(|start| start.deadline).min() {
             let now = Instant::now();
@@ -410,9 +412,9 @@ fn start_tunnel_job_chunk<F>(
     debug_assert_eq!(next_report_index, jobs.len());
 }
 
-/// SSHプロセスを開始してバッチ起動確認へ登録する
+/// SSHプロセスを開始して起動確認へ登録する
 fn spawn_pending_tunnel_start(
-    chunk_index: usize,
+    job_index: usize,
     resolved: &ResolvedTunnelConfig,
     options: StartTunnelOptions,
 ) -> Result<PendingTunnelStart, TunnelRuntimeError> {
@@ -422,7 +424,7 @@ fn spawn_pending_tunnel_start(
     let deadline = Instant::now() + startup_readiness_wait_period(resolved.timeouts);
 
     Ok(PendingTunnelStart {
-        chunk_index,
+        job_index,
         child,
         deadline,
     })
@@ -487,7 +489,7 @@ fn report_completed_start_results<F>(
 /// トンネル状態の一覧を取得する
 pub fn tunnel_statuses(state_path: &Path) -> Result<Vec<TunnelRuntimeStatus>, TunnelRuntimeError> {
     let state_file = read_state_file(state_path)?;
-    let probe = RuntimeStatusProbe::from_states(&state_file.tunnels);
+    let probe = RuntimeStatusProbe::for_monitoring(&state_file.tunnels);
 
     Ok(tunnel_statuses_from_state_file(state_file, &probe))
 }
@@ -500,7 +502,7 @@ pub fn tunnel_statuses_for_state_files(
         .iter()
         .map(|path| read_state_file(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let probe = RuntimeStatusProbe::from_states(
+    let probe = RuntimeStatusProbe::for_monitoring(
         state_files
             .iter()
             .flat_map(|state_file| state_file.tunnels.iter()),
@@ -720,14 +722,27 @@ fn tunnel_process_state(state: &TunnelState) -> ProcessState {
 struct RuntimeStatusProbe {
     pid_is_running: HashMap<u32, bool>,
     local_port_processes: HashMap<u16, LocalPortProcesses>,
+    #[cfg(target_os = "macos")]
+    confirmed_listeners: HashSet<(u32, u16)>,
 }
 
 impl RuntimeStatusProbe {
+    /// 表示・監視時だけ OS から直接取得した待ち受け情報を利用する。
+    fn for_monitoring<'a>(states: impl IntoIterator<Item = &'a TunnelState>) -> Self {
+        Self::inspect(states, true)
+    }
+
     /// 状態一覧からプロセス状態の検査結果を初期化する
     fn from_states<'a>(states: impl IntoIterator<Item = &'a TunnelState>) -> Self {
+        Self::inspect(states, false)
+    }
+
+    fn inspect<'a>(states: impl IntoIterator<Item = &'a TunnelState>, _monitoring: bool) -> Self {
         let mut pid_is_running = HashMap::new();
         let mut running_pids = HashSet::new();
         let mut local_ports = HashSet::new();
+        #[cfg(target_os = "macos")]
+        let mut confirmed_listeners = HashSet::new();
 
         for state in states {
             let is_running = pid_is_running
@@ -735,6 +750,12 @@ impl RuntimeStatusProbe {
                 .or_insert_with(|| process_is_running(state.pid));
 
             if *is_running {
+                #[cfg(target_os = "macos")]
+                if _monitoring && macos_has_listener(state.pid, state.local_port) {
+                    confirmed_listeners.insert((state.pid, state.local_port));
+                    continue;
+                }
+
                 running_pids.insert(state.pid);
                 local_ports.insert(state.local_port);
             }
@@ -746,11 +767,21 @@ impl RuntimeStatusProbe {
         Self {
             pid_is_running,
             local_port_processes,
+            #[cfg(target_os = "macos")]
+            confirmed_listeners,
         }
     }
 
     /// 保存済み runtime の現在状態を判定する
     fn process_state_for(&self, state: &TunnelState) -> ProcessState {
+        #[cfg(target_os = "macos")]
+        if self
+            .confirmed_listeners
+            .contains(&(state.pid, state.local_port))
+        {
+            return ProcessState::Running;
+        }
+
         let pid_is_running = self
             .pid_is_running
             .get(&state.pid)
@@ -766,6 +797,21 @@ impl RuntimeStatusProbe {
 
         process_state_from_probe(state.pid, pid_is_running, local_port_processes)
     }
+}
+
+/// macOS で対象プロセスの TCP待ち受けを確認する。取得できない場合も false を返す。
+#[cfg(target_os = "macos")]
+pub fn macos_has_listener(pid: u32, port: u16) -> bool {
+    unsafe extern "C" {
+        fn fwd_deck_has_listener(pid: libc::pid_t, port: u16) -> bool;
+    }
+
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+
+    // SAFETY: C 側には値だけを渡す。取得用バッファは C 側で確保してサイズを検査する。
+    unsafe { fwd_deck_has_listener(pid, port) }
 }
 
 /// トンネルPIDとLISTEN状態が一致するかを判定する
@@ -913,10 +959,10 @@ struct StartTunnelJob {
     resolved: ResolvedTunnelConfig,
 }
 
-/// バッチ単位で起動確認中のSSH子プロセスを保持する
+/// 起動確認中の SSH子プロセスを保持する
 #[derive(Debug)]
 struct PendingTunnelStart {
-    chunk_index: usize,
+    job_index: usize,
     child: Child,
     deadline: Instant,
 }
@@ -1029,7 +1075,7 @@ fn find_local_port_processes_by_ports_for_pids(
     find_local_port_processes_by_ports_with_pid_filter(local_ports, Some(pids))
 }
 
-/// 必要に応じて PID を絞り込んで LISTEN プロセスを取得する
+/// 必要に応じて PID を絞り込んで待ち受け中のプロセスを取得する。
 fn find_local_port_processes_by_ports_with_pid_filter(
     local_ports: &HashSet<u16>,
     pids: Option<&HashSet<u32>>,
@@ -1042,11 +1088,17 @@ fn find_local_port_processes_by_ports_with_pid_filter(
     command.arg("-nP");
 
     if let Some(pids) = pids {
-        command.arg("-a").arg("-p").arg(lsof_pid_list(pids));
-    }
-
-    for local_port in local_ports {
-        command.arg(format!("-iTCP:{local_port}"));
+        // ポートを個別に指定すると未開通のものが1つでもあれば lsof が失敗する。
+        // 指定した PID の待ち受けを取得し、対象ポートは出力を分類するときに絞り込む。
+        command
+            .arg("-a")
+            .arg("-p")
+            .arg(lsof_pid_list(pids))
+            .arg("-iTCP");
+    } else {
+        for local_port in local_ports {
+            command.arg(format!("-iTCP:{local_port}"));
+        }
     }
 
     command
@@ -1397,6 +1449,40 @@ mod tests {
         assert!(processes.is_empty());
     }
 
+    #[test]
+    fn startup_probe_keeps_ready_port_while_another_is_not_listening() {
+        let ready = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ready_port = ready.local_addr().unwrap().port();
+        let other = std::net::TcpStream::connect(ready.local_addr().unwrap()).unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let unrelated = TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let listeners = probe_startup_listeners(
+            [(process::id(), ready_port), (process::id(), other_port)],
+            find_local_port_processes_by_ports_for_pids,
+        );
+
+        assert!(listeners[&ready_port].contains_pid(process::id()));
+        assert!(!listeners.contains_key(&other_port));
+        assert!(!listeners.contains_key(&unrelated.local_addr().unwrap().port()));
+    }
+
+    #[test]
+    fn tracked_probe_distinguishes_running_and_stale_ports_on_the_same_pid() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolved = resolved_tunnel_with_local_port(port);
+        let active = TunnelState::from_resolved_tunnel(&resolved, process::id(), 1);
+        let mut stale = active.clone();
+        let other = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stale.local_port = other.local_addr().unwrap().port();
+
+        let probe = RuntimeStatusProbe::from_states([&active, &stale]);
+
+        assert_eq!(probe.process_state_for(&active), ProcessState::Running);
+        assert_eq!(probe.process_state_for(&stale), ProcessState::Stale);
+    }
+
     /// 後続の起動結果が先に確定しても入力順で通知することを検証する
     #[test]
     fn completed_start_results_are_reported_in_input_order() {
@@ -1643,6 +1729,19 @@ mod tests {
         let local_port = listener.local_addr().expect("read listener address").port();
 
         assert!(local_port_is_listening_for_pid(process::id(), local_port));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_probe_matches_only_tcp_listeners_and_detects_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+
+        assert!(macos_has_listener(process::id(), port));
+        drop(listener);
+        assert!(!macos_has_listener(process::id(), port));
+        drop(udp);
     }
 
     /// 複数状態ファイルの状態取得が入力順のファイル単位で結果を返すことを検証する

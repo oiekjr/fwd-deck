@@ -12,13 +12,7 @@ import * as React from "react";
 import { cn } from "../../lib/utils";
 
 type ButtonVariant =
-  | "danger"
-  | "danger-soft"
-  | "ghost"
-  | "outline"
-  | "primary"
-  | "secondary"
-  | "tertiary";
+  "danger" | "danger-soft" | "ghost" | "outline" | "primary" | "secondary" | "tertiary";
 
 type ButtonSize = "lg" | "md" | "sm";
 

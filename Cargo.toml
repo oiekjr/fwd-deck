@@ -8,7 +8,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
@@ -21,14 +21,14 @@ objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
-shlex = "1"
+shlex = "2"
 tauri = "2.13.1"
 tauri-build = "2.8.1"
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-single-instance = "2.5.5"
 tempfile = "3"
 thiserror = "2"
-toml = "0.8"
+toml = "1"
 unicode-width = "0.2"
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }

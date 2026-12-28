@@ -91,24 +91,14 @@ type AddTunnelMode = "manual" | "ssh-command";
 type RunningTunnelsOnQuitDefaultAction = "stop" | "keep";
 
 type HeroButtonVariant =
-  | "danger"
-  | "danger-soft"
-  | "ghost"
-  | "outline"
-  | "primary"
-  | "secondary"
-  | "tertiary";
+  "danger" | "danger-soft" | "ghost" | "outline" | "primary" | "secondary" | "tertiary";
 
 type HeroButtonSize = "lg" | "md" | "sm";
 
 type AlertStatus = "accent" | "danger" | "success" | "warning";
 
 type CliIntegrationStatus =
-  | "installed"
-  | "missing"
-  | "conflict"
-  | "unavailable"
-  | "permissionDenied";
+  "installed" | "missing" | "conflict" | "unavailable" | "permissionDenied";
 
 type AppCommand =
   | "load_dashboard"

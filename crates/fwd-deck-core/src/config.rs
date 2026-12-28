@@ -491,6 +491,11 @@ pub enum ConfigEditError {
     )]
     DuplicateName { path: PathBuf, name: String },
     #[error(
+        "Refusing to write through a symbolic link that does not point to an existing fwd-deck configuration: {}",
+        format_path_for_display(.path)
+    )]
+    UnsafeLink { path: PathBuf },
+    #[error(
         "Local port already exists in configuration file: {local_port} ({existing_name}, {})",
         format_path_for_display(.path)
     )]
@@ -719,6 +724,7 @@ pub fn read_config_override_file(
 }
 
 /// SSH引数を検証して指定された設定ファイルにトンネルを追加する。
+/// 参照先が既存の設定ではないシンボリックリンクは拒否する。
 pub fn add_tunnel_to_config_file(
     path: &Path,
     kind: ConfigSourceKind,
@@ -758,6 +764,7 @@ pub fn add_tunnel_to_config_file(
 }
 
 /// 全件の SSH引数を検証してから指定された設定ファイルにトンネルをまとめて追加する。
+/// 参照先が既存の設定ではないシンボリックリンクは拒否する。
 pub fn add_tunnels_to_config_file(
     path: &Path,
     kind: ConfigSourceKind,
@@ -877,7 +884,8 @@ pub fn update_tunnel_in_config_file(
     Ok(file)
 }
 
-/// local override ファイルへトンネル上書きを追加または更新する
+/// local override ファイルへトンネル上書きを追加または更新する。
+/// 参照先が既存の設定ではないシンボリックリンクは拒否する。
 pub fn upsert_tunnel_override_in_config_file(
     path: &Path,
     tunnel_override: TunnelConfigOverride,
@@ -1303,24 +1311,13 @@ fn read_config_file_for_edit(
     kind: ConfigSourceKind,
     create_if_missing: bool,
 ) -> Result<LoadedConfigFile, ConfigEditError> {
-    if !path.exists() {
-        if create_if_missing {
-            return Ok(LoadedConfigFile::with_timeouts(
-                ConfigSource::new(kind, path.to_path_buf()),
-                default_timeout_config_for_new_file(),
-                Vec::new(),
-            ));
-        }
-
-        return Err(ConfigEditError::Missing {
-            path: path.to_path_buf(),
-        });
-    }
-
-    let content = fs::read_to_string(path).map_err(|source| ConfigEditError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let Some(content) = read_content_for_edit(path, create_if_missing)? else {
+        return Ok(LoadedConfigFile::with_timeouts(
+            ConfigSource::new(kind, path.to_path_buf()),
+            default_timeout_config_for_new_file(),
+            Vec::new(),
+        ));
+    };
     let raw =
         toml::from_str::<RawConfigFile>(&content).map_err(|source| ConfigEditError::Parse {
             path: path.to_path_buf(),
@@ -1339,23 +1336,12 @@ fn read_config_override_file_for_edit(
     path: &Path,
     create_if_missing: bool,
 ) -> Result<LoadedConfigOverrideFile, ConfigEditError> {
-    if !path.exists() {
-        if create_if_missing {
-            return Ok(LoadedConfigOverrideFile::new(
-                ConfigSource::new(ConfigSourceKind::Local, path.to_path_buf()),
-                Vec::new(),
-            ));
-        }
-
-        return Err(ConfigEditError::Missing {
-            path: path.to_path_buf(),
-        });
-    }
-
-    let content = fs::read_to_string(path).map_err(|source| ConfigEditError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let Some(content) = read_content_for_edit(path, create_if_missing)? else {
+        return Ok(LoadedConfigOverrideFile::new(
+            ConfigSource::new(ConfigSourceKind::Local, path.to_path_buf()),
+            Vec::new(),
+        ));
+    };
     let raw = toml::from_str::<RawConfigOverrideFile>(&content).map_err(|source| {
         ConfigEditError::Parse {
             path: path.to_path_buf(),
@@ -1367,6 +1353,43 @@ fn read_config_override_file_for_edit(
         ConfigSource::new(ConfigSourceKind::Local, path.to_path_buf()),
         normalize_tunnel_overrides(raw.tunnels),
     ))
+}
+
+/// 編集対象の内容を読み込み、新規作成する場合は None を返す。
+/// 新規作成を許可する編集では、参照先が既存の設定ではないシンボリックリンクを拒否する。
+fn read_content_for_edit(
+    path: &Path,
+    create_if_missing: bool,
+) -> Result<Option<String>, ConfigEditError> {
+    let content = if path.exists() {
+        let content = fs::read_to_string(path).map_err(|source| ConfigEditError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Some(content)
+    } else if create_if_missing {
+        None
+    } else {
+        return Err(ConfigEditError::Missing {
+            path: path.to_path_buf(),
+        });
+    };
+
+    // 未信頼のリポジトリに含まれるリンクから、シェルの起動ファイルなどに name を書き込ませない
+    let points_to_config = content.as_deref().is_some_and(contains_config_entry);
+    if create_if_missing && path.is_symlink() && !points_to_config {
+        return Err(ConfigEditError::UnsafeLink {
+            path: path.to_path_buf(),
+        });
+    }
+
+    Ok(content)
+}
+
+/// 最上位の項目の有無から、空またはコメントだけのファイルと設定を区別する。
+/// TOML の構文や項目名の誤りは、後続の解析で報告するため対象としない。
+fn contains_config_entry(content: &str) -> bool {
+    !toml::from_str::<toml::Table>(content).is_ok_and(|table| table.is_empty())
 }
 
 /// 設定ファイルへトンネル一覧を書き込む
@@ -3018,6 +3041,232 @@ unknown = true
 
         remove_tunnel_override_from_config_file(&path, "db").expect("remove tunnel override");
         assert!(!path.exists());
+    }
+
+    /// 参照先のないリンクを経由した override の保存が拒否されることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_override_upsert_rejects_dangling_link() {
+        let temp_dir = TempDir::new().expect("create a temporary directory");
+        let target_path = temp_dir.path().join("outside.toml");
+        let override_path = temp_dir.path().join("fwd-deck.override.toml");
+        std::os::unix::fs::symlink(&target_path, &override_path).expect("create a link");
+
+        let result = upsert_tunnel_override_in_config_file(&override_path, port_override("db"));
+
+        assert!(matches!(result, Err(ConfigEditError::UnsafeLink { .. })));
+        assert!(!target_path.exists());
+    }
+
+    /// トンネル設定を含まない参照先が override の保存で上書きされないことを検証する
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_override_upsert_rejects_link_to_file_without_tunnels() {
+        let temp_dir = TempDir::new().expect("create a temporary directory");
+        let target_path = temp_dir.path().join("outside");
+        let override_path = temp_dir.path().join("fwd-deck.override.toml");
+        fs::write(&target_path, "# unrelated\n").expect("write an unrelated file");
+        std::os::unix::fs::symlink(&target_path, &override_path).expect("create a link");
+
+        let result = upsert_tunnel_override_in_config_file(&override_path, port_override("db"));
+
+        assert!(matches!(result, Err(ConfigEditError::UnsafeLink { .. })));
+        assert_eq!(
+            fs::read_to_string(&target_path).expect("read the unrelated file"),
+            "# unrelated\n"
+        );
+    }
+
+    /// 既存の override を指すリンクは引き続き編集できることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_override_upsert_updates_existing_override_through_link() {
+        let temp_dir = TempDir::new().expect("create a temporary directory");
+        let target_path = temp_dir.path().join("shared.override.toml");
+        let override_path = temp_dir.path().join("fwd-deck.override.toml");
+        fs::write(
+            &target_path,
+            "[[tunnels]]\nname = \"db\"\nlocal_port = 15432\n",
+        )
+        .expect("write the linked override");
+        std::os::unix::fs::symlink(&target_path, &override_path).expect("create a link");
+
+        upsert_tunnel_override_in_config_file(&override_path, port_override("db"))
+            .expect("update the override through the link");
+
+        let updated = read_config_override_file(&target_path)
+            .expect("read the linked override")
+            .expect("linked override exists");
+        assert_eq!(updated.tunnels, vec![port_override("db")]);
+        assert!(override_path.is_symlink());
+    }
+
+    /// 参照先のないリンクを経由した設定ファイルの新規作成が拒否されることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn adding_tunnels_rejects_dangling_link() {
+        let temp_dir = TempDir::new().expect("create a temporary directory");
+        let target_path = temp_dir.path().join("outside.toml");
+        let config_path = temp_dir.path().join("fwd-deck.toml");
+        std::os::unix::fs::symlink(&target_path, &config_path).expect("create a link");
+
+        let single =
+            add_tunnel_to_config_file(&config_path, ConfigSourceKind::Local, tunnel("db", 15432));
+        let multiple = add_tunnels_to_config_file(
+            &config_path,
+            ConfigSourceKind::Local,
+            vec![tunnel("db", 15432)],
+        );
+
+        assert!(matches!(single, Err(ConfigEditError::UnsafeLink { .. })));
+        assert!(matches!(multiple, Err(ConfigEditError::UnsafeLink { .. })));
+        assert!(!target_path.exists());
+    }
+
+    /// 設定を含まない参照先への単件追加が拒否され、内容が保持されることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn adding_tunnel_rejects_link_to_file_without_config() {
+        for content in ["", "# unrelated\n"] {
+            let (_temp_dir, config_path, target_path) = linked_config(content);
+
+            let result = add_tunnel_to_config_file(
+                &config_path,
+                ConfigSourceKind::Local,
+                tunnel("db", 15432),
+            );
+
+            assert!(matches!(result, Err(ConfigEditError::UnsafeLink { .. })));
+            assert_eq!(
+                fs::read_to_string(&target_path).expect("read the unrelated file"),
+                content
+            );
+        }
+    }
+
+    /// 設定を含まない参照先への一括追加が拒否され、内容が保持されることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn adding_tunnels_rejects_link_to_file_without_config() {
+        for content in ["", "# unrelated\n"] {
+            let (_temp_dir, config_path, target_path) = linked_config(content);
+
+            let result = add_tunnels_to_config_file(
+                &config_path,
+                ConfigSourceKind::Local,
+                vec![tunnel("db", 15432), tunnel("cache", 16379)],
+            );
+
+            assert!(matches!(result, Err(ConfigEditError::UnsafeLink { .. })));
+            assert_eq!(
+                fs::read_to_string(&target_path).expect("read the unrelated file"),
+                content
+            );
+        }
+    }
+
+    /// 既存の設定を指すリンクへ単件追加できることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn adding_tunnel_updates_existing_config_through_link() {
+        for (content, existing_names) in EXISTING_CONFIGS {
+            let (_temp_dir, config_path, target_path) = linked_config(content);
+
+            add_tunnel_to_config_file(&config_path, ConfigSourceKind::Local, tunnel("db", 15432))
+                .expect("add a tunnel through the link");
+
+            assert_eq!(
+                tunnel_names(&target_path),
+                [existing_names, &["db"]].concat()
+            );
+            assert!(config_path.is_symlink());
+        }
+    }
+
+    /// 既存の設定を指すリンクへ一括追加できることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn adding_tunnels_updates_existing_config_through_link() {
+        for (content, existing_names) in EXISTING_CONFIGS {
+            let (_temp_dir, config_path, target_path) = linked_config(content);
+
+            add_tunnels_to_config_file(
+                &config_path,
+                ConfigSourceKind::Local,
+                vec![tunnel("db", 15432), tunnel("cache", 16379)],
+            )
+            .expect("add tunnels through the link");
+
+            assert_eq!(
+                tunnel_names(&target_path),
+                [existing_names, &["db", "cache"]].concat()
+            );
+            assert!(config_path.is_symlink());
+        }
+    }
+
+    /// リンク経由で最後のトンネルを削除した後も再び追加できることを検証する
+    #[cfg(unix)]
+    #[test]
+    fn linked_config_accepts_tunnel_after_removing_last_one() {
+        let (_temp_dir, config_path, target_path) = linked_config(EXISTING_TUNNEL_CONFIG);
+
+        remove_tunnel_from_config_file(&config_path, ConfigSourceKind::Local, "existing")
+            .expect("remove the last tunnel through the link");
+        add_tunnel_to_config_file(&config_path, ConfigSourceKind::Local, tunnel("db", 15432))
+            .expect("add a tunnel through the link");
+
+        assert_eq!(tunnel_names(&target_path), ["db"]);
+    }
+
+    #[cfg(unix)]
+    const EXISTING_TUNNEL_CONFIG: &str = r#"[[tunnels]]
+name = "existing"
+local_port = 15000
+remote_host = "db.example.com"
+remote_port = 5432
+ssh_user = "user"
+ssh_host = "bastion.example.com"
+"#;
+
+    /// fwd-deck の設定と判断できる内容と、そこに含まれるトンネル名
+    #[cfg(unix)]
+    const EXISTING_CONFIGS: [(&str, &[&str]); 3] = [
+        (EXISTING_TUNNEL_CONFIG, &["existing"]),
+        ("[timeouts]\nconnect_timeout_seconds = 9\n", &[]),
+        ("tunnels = []\n", &[]),
+    ];
+
+    /// 指定した内容のファイルを指す設定ファイルのリンクを生成する
+    #[cfg(unix)]
+    fn linked_config(content: &str) -> (TempDir, PathBuf, PathBuf) {
+        let temp_dir = TempDir::new().expect("create a temporary directory");
+        let config_path = temp_dir.path().join("fwd-deck.toml");
+        let target_path = temp_dir.path().join("target");
+        fs::write(&target_path, content).expect("write the link target");
+        std::os::unix::fs::symlink(&target_path, &config_path).expect("create a link");
+
+        (temp_dir, config_path, target_path)
+    }
+
+    /// 設定ファイルに含まれるトンネル名を取得する
+    #[cfg(unix)]
+    fn tunnel_names(path: &Path) -> Vec<String> {
+        read_config_file(path, ConfigSourceKind::Local)
+            .expect("read the configuration")
+            .expect("configuration exists")
+            .tunnels
+            .into_iter()
+            .map(|tunnel| tunnel.name)
+            .collect()
+    }
+
+    /// ローカルポートだけを変更する override を生成する
+    #[cfg(unix)]
+    fn port_override(name: &str) -> TunnelConfigOverride {
+        let mut tunnel_override = TunnelConfigOverride::new(name.to_owned());
+        tunnel_override.local_port = Some(25432);
+        tunnel_override
     }
 
     /// 本体 rename と削除に override が追従することを検証する

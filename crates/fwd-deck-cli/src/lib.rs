@@ -832,19 +832,23 @@ pub fn load_version_status() -> VersionStatus {
 
 /// GitHub Releases の latest release を取得する
 fn fetch_latest_release() -> Result<LatestRelease, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(RELEASE_CHECK_TIMEOUT_SECONDS))
-        .build();
+    // ureq 3 は環境変数のプロキシを既定で使うため、従来どおり直接接続する
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(RELEASE_CHECK_TIMEOUT_SECONDS)))
+        .proxy(None)
+        .build()
+        .into();
     let user_agent = format!("{RELEASE_USER_AGENT_PRODUCT}/{}", env!("CARGO_PKG_VERSION"));
 
     let response = agent
         .get(RELEASE_API_URL)
-        .set("User-Agent", &user_agent)
-        .set("Accept", RELEASE_ACCEPT_HEADER)
-        .set("X-GitHub-Api-Version", RELEASE_API_VERSION)
+        .header("User-Agent", &user_agent)
+        .header("Accept", RELEASE_ACCEPT_HEADER)
+        .header("X-GitHub-Api-Version", RELEASE_API_VERSION)
         .call()
         .map_err(|error| error.to_string())?
-        .into_json::<GitHubLatestReleaseResponse>()
+        .body_mut()
+        .read_json::<GitHubLatestReleaseResponse>()
         .map_err(|error| error.to_string())?;
 
     latest_release_from_response(response)

@@ -838,6 +838,30 @@ fn config_import_ssh_rejects_name_for_multiple_forwards() {
     assert!(!workspace.config_path().exists());
 }
 
+/// config import-ssh が設定を含まない参照先を書き換えないことを検証する
+#[cfg(unix)]
+#[test]
+fn config_import_ssh_rejects_link_to_file_without_config() {
+    let workspace = TestWorkspace::new();
+    let target_path = workspace.temp_dir.path().join("unrelated");
+    fs::write(&target_path, "# unrelated\n").expect("write an unrelated file");
+    std::os::unix::fs::symlink(&target_path, workspace.config_path()).expect("create a link");
+
+    let output = workspace.run([
+        "config",
+        "import-ssh",
+        "--scope",
+        "local",
+        "--command",
+        "ssh -L 15432:db.example.com:5432 user@bastion",
+    ]);
+
+    assert!(!output.status.success());
+    output.assert_stderr_contains("Refusing to write through a symbolic link");
+    let content = fs::read_to_string(&target_path).expect("read the unrelated file");
+    assert_eq!(content, "# unrelated\n");
+}
+
 /// config import-ssh が既存 local_port との重複を拒否することを検証する
 #[test]
 fn config_import_ssh_rejects_existing_local_port_conflict() {
